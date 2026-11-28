@@ -1,0 +1,21 @@
+name: Release
+on:
+  push:
+    branches: [main]
+    paths: [latest.json]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create release for the version in latest.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          v=$(python3 -c "import json;print(json.load(open('latest.json'))['version'])")
+          notes=$(python3 -c "import json;print(json.load(open('latest.json')).get('notes',''))")
+          if gh release view "v$v" >/dev/null 2>&1; then echo "v$v already exists"; exit 0; fi
+          gh release create "v$v" KingshotEditorSetup.exe --title "Kingshot Editor $v" --notes "$notes" --target "$GITHUB_SHA"
