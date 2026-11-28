@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1
+
+- New: **⚙ Settings** button. Pick the folder the Open video window starts in, and the folder exports are saved to.
+- Fixed: exports and the 📁 button now always use the export folder you picked (default stays Videos\YT Ready).
+
 ## 1.0.1
 
 - Fixed: the close (X) button and Esc in the **?** window did nothing.

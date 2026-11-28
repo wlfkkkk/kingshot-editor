@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFil
 
 APP_NAME = "Kingshot Editor"
 UPDATE_REPO = "wlfkkkk/kingshot-editor"   # public GitHub repo: latest.json + kingshot_editor.py on main = the update
-APP_VERSION = "1.0.1"     # bump on every release: shown in the ? window, used by the installer
+APP_VERSION = "1.1"     # bump on every release: shown in the ? window, used by the installer
 FORMATS = {   # key: (width, height, label)
     "short": (1080, 1920, "YouTube Short · 9:16 (max 3 min)"),
     "tall": (1080, 1920, "YouTube video · 9:16 vertical"),
@@ -1402,11 +1402,76 @@ def open_folder(path):
     QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
 
-def yt_ready_dir():
+def default_yt_ready_dir():
     """Videos\\YT Ready. Asks Windows where Videos really is (it can be moved, e.g. into OneDrive), the same
     place setup.ps1 creates the folder."""
     base = QStandardPaths.writableLocation(QStandardPaths.MoviesLocation)
     return Path(base or (Path.home() / "Videos")) / "YT Ready"
+
+
+def _saved_dir(key):
+    v = str(QSettings("KingshotEditor", "KingshotEditor").value(key, "") or "").strip()
+    return Path(v) if v else None
+
+
+def yt_ready_dir():
+    """Where exports land: the folder picked in Settings, else Videos\\YT Ready."""
+    return _saved_dir("outputDir") or default_yt_ready_dir()
+
+
+def source_dir():
+    """Where the Open video window starts: the folder picked in Settings (None = remember the last one)."""
+    d = _saved_dir("sourceDir")
+    return d if d and d.is_dir() else None
+
+
+class SettingsDialog(QDialog):
+    """Two folders: where to look for videos first, and where finished exports go."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle("Settings")
+        self.setMinimumWidth(560)
+        self.s = QSettings("KingshotEditor", "KingshotEditor")
+        lay = QVBoxLayout(self); lay.setSpacing(10)
+        self.src = self._row(lay, "Look for videos here first", "sourceDir",
+                             "Empty = the folder you used last")
+        self.out = self._row(lay, "Exported videos go here", "outputDir",
+                             f"Empty = {default_yt_ready_dir()}")
+        note = QLabel("The 📁 button in the top bar opens the export folder.")
+        note.setStyleSheet(f"color:{C_DIM}"); lay.addWidget(note)
+        bb = QHBoxLayout(); bb.addStretch(1)
+        ok = QPushButton("Save"); ok.setObjectName("primary"); ok.clicked.connect(self.save)
+        cancel = QPushButton("Cancel"); cancel.clicked.connect(self.reject)
+        bb.addWidget(cancel); bb.addWidget(ok); lay.addLayout(bb)
+
+    def _row(self, lay, title, key, hint):
+        lay.addWidget(QLabel(f"<b>{title}</b>"))
+        h = QHBoxLayout()
+        e = QLineEdit(str(self.s.value(key, "") or "")); e.setPlaceholderText(hint)
+        b = QPushButton("Browse…"); r = QPushButton("Reset")
+        b.clicked.connect(lambda: self._pick(e, title))
+        r.clicked.connect(lambda: e.setText(""))
+        h.addWidget(e, 1); h.addWidget(b); h.addWidget(r); lay.addLayout(h)
+        e.setProperty("key", key)
+        return e
+
+    def _pick(self, e, title):
+        start = e.text().strip() or str(Path.home() / "Videos")
+        d = QFileDialog.getExistingDirectory(self, title, start)
+        if d:
+            e.setText(str(Path(d)))
+
+    def save(self):
+        for e in (self.src, self.out):
+            v = e.text().strip()
+            if v:
+                try:
+                    Path(v).mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    return QMessageBox.warning(self, APP_NAME, f"Can't use this folder:\n{v}")
+            self.s.setValue(e.property("key"), v)
+        self.accept()
 
 
 PREVIEWS = APP_DIR.parent / "preview"                    # small H.264 stand-ins for videos Windows can't preview
@@ -2428,7 +2493,8 @@ class Main(QMainWindow):
         self.yt_bg = None
         self.b_undo = self.tbtn(tb, "↶ Undo", self.undo)
         self.b_redo = self.tbtn(tb, "↷ Redo", self.redo)
-        self.tbtn(tb, "📁", lambda: open_folder(yt_ready_dir())).setToolTip("Open the YT Ready folder (your exports)")
+        self.tbtn(tb, "📁", lambda: open_folder(yt_ready_dir())).setToolTip("Open the folder your exports go to")
+        self.tbtn(tb, "⚙", lambda: SettingsDialog(self).exec()).setToolTip("Settings: video and export folders")
         sp = QWidget(); sp.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred); tb.addWidget(sp)
         self.l_len = QLabel(""); self.l_len.setStyleSheet(f"color:{C_DIM}; margin-right:8px"); tb.addWidget(self.l_len)
         self.tbtn(tb, "?", self.show_help).setToolTip("Keyboard shortcuts and tips")
@@ -2975,6 +3041,9 @@ class Main(QMainWindow):
 
     # ---- files
     def last_dir(self):
+        sd = source_dir()
+        if sd:
+            return str(sd)
         return self.settings.value("lastDir", str(Path.home() / "Videos"))
 
     def open_video(self):
@@ -2998,7 +3067,7 @@ class Main(QMainWindow):
         if not self.p.src:
             return self.toast("Open a video first.")
         fs, _ = QFileDialog.getOpenFileNames(self, "Add songs (you can pick several)",
-                                             self.settings.value("musicDir", self.last_dir()),
+                                             self.settings.value("musicDir", self.settings.value("lastDir", str(Path.home() / "Videos"))),
                                              "Audio (*.mp3 *.m4a *.wav *.ogg *.aac *.flac *.opus *.wma);;All files (*)")
         if fs:
             self.settings.setValue("musicDir", str(Path(fs[0]).parent))
@@ -3407,7 +3476,7 @@ class Main(QMainWindow):
             return self.toast("Nothing left to export: the whole video is cut out.")
         self.pause()
         src = Path(p.src)
-        # exports always start in Videos\YT Ready (created on the fly), every time
+        # exports start in the Settings export folder (default Videos\YT Ready), created on the fly, every time
         out_dir = yt_ready_dir()
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
