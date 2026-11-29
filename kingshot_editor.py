@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFil
 
 APP_NAME = "Kingshot Editor"
 UPDATE_REPO = "wlfkkkk/kingshot-editor"   # public GitHub repo: latest.json + kingshot_editor.py on main = the update
-APP_VERSION = "1.1"     # bump on every release: shown in the ? window, used by the installer
+APP_VERSION = "1.1.1"     # bump on every release: shown in the ? window, used by the installer
 FORMATS = {   # key: (width, height, label)
     "short": (1080, 1920, "YouTube Short · 9:16 (max 3 min)"),
     "tall": (1080, 1920, "YouTube video · 9:16 vertical"),
@@ -3009,7 +3009,7 @@ class Main(QMainWindow):
             mp.setSource(QUrl.fromLocalFile(p.preview or p.src))
             self.vaplayer = (mp, ao, p.src)
         mp, ao, _ = self.vaplayer
-        ao.setVolume(min(1.0, p.vvol))
+        ao.setVolume(self.preview_vol(p.vvol))
         pos = p.from_out(f) if playing and f < p.fin_dur() else None
         if pos is None:
             if mp.playbackState() == QMediaPlayer.PlayingState:
@@ -3020,10 +3020,24 @@ class Main(QMainWindow):
         elif abs(mp.position() / 1000 - pos) > 0.35:
             mp.setPosition(int(pos * 1000))
 
+    def preview_vol(self, v):
+        """Players can't go above 100%, so when anything is boosted the rest is scaled down
+        by the same factor. The balance between video sound and music stays as in the export."""
+        top = max([1.0, self.p.vvol] + [m["vol"] for m in self.p.musics])
+        return clamp(v / top, 0.0, 1.0)
+
     def sound_ui_changed(self):
         self.p.vvol = self.s_vvol.value() / 100
-        self.aout.setVolume(min(1.0, self.p.vvol))
+        self.aout.setVolume(self.preview_vol(self.p.vvol))
         self.aout.setMuted(self.video_sound_mode() != "own" and not self._await_first)
+        if self.vaplayer:
+            self.vaplayer[1].setVolume(self.preview_vol(self.p.vvol))
+        for mp, ao in self.mplayers.values():
+            if mp.playbackState() == QMediaPlayer.PlayingState:
+                o = self.p.fin(self.cur_time())
+                m = next((x for x in self.p.musics if self.mplayers.get(x["id"], (None,))[0] is mp), None)
+                if m:
+                    ao.setVolume(self.preview_vol(self.p.clip_gain(m, o)))
 
     def music_flag(self, it, key, on):
         self.push_undo()
@@ -3411,7 +3425,7 @@ class Main(QMainWindow):
                 if mp.playbackState() == QMediaPlayer.PlayingState:
                     mp.pause()
                 continue
-            ao.setVolume(min(1.0, p.clip_gain(m, o)))
+            ao.setVolume(self.preview_vol(p.clip_gain(m, o)))
             if mp.playbackState() != QMediaPlayer.PlayingState:
                 mp.setPosition(int(pos * 1000)); mp.play()
             elif abs(mp.position() / 1000 - pos) > 0.35:
