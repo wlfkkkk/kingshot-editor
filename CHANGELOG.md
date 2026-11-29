@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.1
+
+- Fixed: changing the video sound volume (and music volume) is now heard in the preview, so you can judge the music against the video sound. Boosts above 100% lower everything else in the preview by the same factor, so the balance matches the export.
+
 ## 1.1
 
 - New: **⚙ Settings** button. Pick the folder the Open video window starts in, and the folder exports are saved to.
