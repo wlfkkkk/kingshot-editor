@@ -381,8 +381,14 @@ class Project:
                 o -= t - c["a"]
         return o
 
+    @property
+    def tdur(self):
+        """Length of the whole project on the source-time line: the main video, or further if a layer runs past its end
+        (the part after the main video is black with the layers on it)."""
+        return max([self.dur] + [o["b"] for o in self.overlays])
+
     def out_dur(self):
-        return self.to_out(self.dur)
+        return self.to_out(self.tdur)
 
     def keep_segments(self):
         segs, p = [], 0.0
@@ -401,7 +407,7 @@ class Project:
             if o <= acc + (b - a) + 1e-9:
                 return a + max(0.0, o - acc)
             acc += b - a
-        return self.dur
+        return self.dur + max(0.0, o - acc)       # past the main video: the black part after it
 
     # the FINAL timeline = after cuts and after speed-up. Music lives on it.
     def fin(self, t):
@@ -669,6 +675,8 @@ def build_export(p: Project, out_path, enc="libx265", dec="cpu"):  # noqa: C901
 
     segs = p.keep_segments()
     total = sum(b - a for a, b in segs)
+    ext = max(0.0, p.tdur - p.dur)          # layers run past the main video: black after it
+    total += ext
     has_a = info.get("has_audio")
     args = [FFMPEG, "-y", "-hide_banner"]
     nvdec = NV_DEC.get(info.get("codec"), "")
@@ -723,6 +731,9 @@ def build_export(p: Project, out_path, enc="libx265", dec="cpu"):  # noqa: C901
     else:
         g.append(f"[vc]{pre}{fg}{'' if no_pad else f',pad={W}:{H}:{px}:{py}:black'}[v0]")
     cur = "v0"
+    if ext > 0.01:      # layers run past the main video: black frames after it, the layers are drawn on those
+        g.append(f"[v0]tpad=stop_mode=add:stop_duration={ext:.3f}:color=black[v0x]")
+        cur = "v0x"
     for i, b in enumerate(p.blurs):
         oa, ob = p.to_out(b["a"]), p.to_out(b["b"])       # blur times on the final timeline
         if ob - oa < 0.01:
@@ -784,7 +795,7 @@ def build_export(p: Project, out_path, enc="libx265", dec="cpu"):  # noqa: C901
 
     if has_a and not (sp != 1 and p.vsound == "mute"):
         tempo = f",atempo={sp}" if sp != 1 and p.vsound == "fast" else ""
-        g.append(f"[ac]aresample=48000:async=1{tempo},atrim=end={total:.3f},volume={p.vvol:.2f}[va]")
+        g.append(f"[ac]aresample=48000:async=1{tempo},apad,atrim=end={total:.3f},volume={p.vvol:.2f}[va]")
     else:
         if has_a:
             g.append("[ac]anullsink")      # video sound muted
@@ -902,39 +913,41 @@ class VideoView(QWidget):
         comp = QImage(cw, ch, QImage.Format_RGB32)
         comp.fill(QColor("black"))
         img = self.img
-        if img is None or img.isNull():
-            return comp
         p = self.p
+        main = not (p.tdur > p.dur and t >= p.dur)       # after the main video ends: black, with the layers on it
+        if main and (img is None or img.isNull()):
+            return comp
         q = QPainter(comp)
         q.setRenderHint(QPainter.SmoothPixmapTransform)
-        vw, vh = img.width(), img.height()
-        if p.frame == "blurbg":
-            tw, th = (27, 48) if p.H > p.W else (48, 27)
-            tiny = img.scaled(tw, th, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-            tiny = tiny.copy((tiny.width() - tw) // 2, (tiny.height() - th) // 2, tw, th)
-            q.drawImage(QRectF(0, 0, cw, ch), tiny)
-            q.fillRect(0, 0, cw, ch, QColor(0, 0, 0, 95))
-        x, y, dw, dh = place(vw, vh, p.frame, p.zoom, p.pos, cw, ch)
-        if dw < vw * 0.98:      # shrinking: proper area filtering instead of bilinear (no shimmer, sharper)
-            q.drawImage(QPointF(x, y), img.scaled(max(1, round(dw)), max(1, round(dh)),
-                                                  Qt.IgnoreAspectRatio, Qt.SmoothTransformation))
-        else:
-            q.drawImage(QRectF(x, y, dw, dh), img)
-        sc = min(cw, ch) / 1080
-        for b in p.blurs:
-            if not (b["a"] <= t < b["b"]):
-                continue
-            br = QRect(int(b["x"] * cw), int(b["y"] * ch), max(1, int(b["w"] * cw)), max(1, int(b["h"] * ch)))
-            br = br.intersected(comp.rect())
-            if br.width() < 2 or br.height() < 2:
-                continue
-            piece = comp.copy(br)
-            k = max(2.0, blur_sigma(b["s"]) * sc * 1.3)
-            small = piece.scaled(max(1, int(br.width() / k)), max(1, int(br.height() / k)),
-                                 Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-            small = small.scaled(max(1, int(br.width() / k * 2)), max(1, int(br.height() / k * 2)),
-                                 Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-            q.drawImage(QRectF(br), small)
+        if main:
+            vw, vh = img.width(), img.height()
+            if p.frame == "blurbg":
+                tw, th = (27, 48) if p.H > p.W else (48, 27)
+                tiny = img.scaled(tw, th, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+                tiny = tiny.copy((tiny.width() - tw) // 2, (tiny.height() - th) // 2, tw, th)
+                q.drawImage(QRectF(0, 0, cw, ch), tiny)
+                q.fillRect(0, 0, cw, ch, QColor(0, 0, 0, 95))
+            x, y, dw, dh = place(vw, vh, p.frame, p.zoom, p.pos, cw, ch)
+            if dw < vw * 0.98:      # shrinking: proper area filtering instead of bilinear (no shimmer, sharper)
+                q.drawImage(QPointF(x, y), img.scaled(max(1, round(dw)), max(1, round(dh)),
+                                                      Qt.IgnoreAspectRatio, Qt.SmoothTransformation))
+            else:
+                q.drawImage(QRectF(x, y, dw, dh), img)
+            sc = min(cw, ch) / 1080
+            for b in p.blurs:
+                if not (b["a"] <= t < b["b"]):
+                    continue
+                br = QRect(int(b["x"] * cw), int(b["y"] * ch), max(1, int(b["w"] * cw)), max(1, int(b["h"] * ch)))
+                br = br.intersected(comp.rect())
+                if br.width() < 2 or br.height() < 2:
+                    continue
+                piece = comp.copy(br)
+                k = max(2.0, blur_sigma(b["s"]) * sc * 1.3)
+                small = piece.scaled(max(1, int(br.width() / k)), max(1, int(br.height() / k)),
+                                     Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+                small = small.scaled(max(1, int(br.width() / k * 2)), max(1, int(br.height() / k * 2)),
+                                     Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+                q.drawImage(QRectF(br), small)
         for o in self.shown_overlays(t):          # pictures go on top of the video and its blurs
             pw = max(1, round(o["w"] * cw))
             ph = max(1, round(pw * o["ih"] / max(1, o["iw"])))
@@ -1177,6 +1190,7 @@ class Timeline(QWidget):
         self.relayout()
         self._drag = None
         self.setFocusPolicy(Qt.NoFocus)
+        self.drag_span = None             # while dragging a layer near the end: room to drag it further out
         self.v0, self.vlen = 0.0, 0.0     # visible window (seconds); vlen 0 = whole video
         self.on_view = None
 
@@ -1196,15 +1210,18 @@ class Timeline(QWidget):
     def area(self):
         return self.LBL, self.width() - self.LBL - 6
 
+    def span(self):
+        return self.drag_span or self.p.tdur
+
     def view(self):
-        d = self.p.dur
+        d = self.span()
         if not d:
             return 0.0, 1.0
         ln = d if not self.vlen or self.vlen >= d else self.vlen
         return clamp(self.v0, 0, d - ln), ln
 
     def set_view(self, v0, vlen):
-        d = self.p.dur
+        d = self.span()
         if not d:
             return
         vlen = clamp(vlen, min(d, 2.0), d)
@@ -1243,7 +1260,7 @@ class Timeline(QWidget):
     def t_of(self, x):
         x0, w = self.area()
         v0, ln = self.view()
-        return clamp(v0 + (x - x0) / max(1, w) * ln, 0, self.p.dur)
+        return clamp(v0 + (x - x0) / max(1, w) * ln, 0, self.span())
 
     def lane_rect(self, lane):
         x0, w = self.area()
@@ -1270,8 +1287,12 @@ class Timeline(QWidget):
             lr = self.lane_rect(lane)
             q.drawText(QRectF(6, lr.top(), self.LBL - 8, lr.height()), Qt.AlignVCenter, name)
             q.setPen(Qt.NoPen)
-            q.setBrush(QColor("#2a3b60") if lane == 0 and p.dur else QColor(C_PANEL2))
+            q.setBrush(QColor(C_PANEL2))
             q.drawRoundedRect(lr, 6, 6)
+            if lane == 0 and p.dur:         # the main video's bar only covers the main video
+                q.setBrush(QColor("#2a3b60"))
+                xe = min(lr.right(), max(lr.left(), self.x_of(p.dur)))
+                q.drawRoundedRect(QRectF(lr.left(), lr.top(), max(0.0, xe - lr.left()), lr.height()), 6, 6)
             q.setPen(QColor(C_DIM))
         if not p.dur:
             return
@@ -1282,7 +1303,7 @@ class Timeline(QWidget):
         step = next((s for s in steps if s / ln * w >= 72), 21600)
         f.setPointSize(8); q.setFont(f)
         t = (v0 // step) * step
-        while t <= min(p.dur, v0 + ln) + 1e-6:
+        while t <= min(self.span(), v0 + ln) + 1e-6:
             x = self.x_of(t)
             q.setPen(QColor("#3d4560")); q.drawLine(int(x), self.RULER - 5, int(x), self.RULER)
             q.setPen(QColor(C_DIM)); q.drawText(QRectF(x - 30, 0, 60, self.RULER - 5), Qt.AlignCenter, fmt(t, step >= 1))
@@ -1451,12 +1472,13 @@ class Timeline(QWidget):
                     it["inn"] = d["inn0"] + (it["a"] - d["a0"])
                 self.win.seek(it["a"])
             elif mode == "b":
-                hi = min(p.dur, it["a"] + it["dur"] - it["inn"]) if vid else p.dur
+                cap = self.span() if d["ikind"] == "ovl" else p.dur
+                hi = min(cap, it["a"] + it["dur"] - it["inn"]) if vid else cap
                 it["b"] = clamp(d["b0"] + dt, it["a"] + 0.05, max(hi, it["a"] + 0.05))
                 self.win.seek(max(it["a"], it["b"] - 0.04))
             else:
                 ln = d["b0"] - d["a0"]
-                it["a"] = clamp(d["a0"] + dt, 0, p.dur - ln)
+                it["a"] = clamp(d["a0"] + dt, 0, (self.span() if d["ikind"] == "ovl" else p.dur) - ln)
                 it["b"] = it["a"] + ln
                 self.win.seek(it["a"])
                 if d["ikind"] == "ovl":          # dragging up / down moves a picture to another track
@@ -1488,6 +1510,8 @@ class Timeline(QWidget):
         if it:
             p.active = (kind, it["id"])
             self.spare = kind == "ovl"
+            if kind == "ovl" and it["b"] >= p.tdur * 0.8 and not self.vlen:
+                self.drag_span = p.tdur * 1.6      # room to drag a layer past the end of the video
             if kind in ("blur", "ovl") and not (it["a"] <= self.win.cur_time() < it["b"]):
                 self.win.seek(it["a"])
             self._drag = {"kind": "item", "it": it, "ikind": kind, "mode": mode, "t0": t, "x0": pos.x(),
@@ -1553,8 +1577,10 @@ class Timeline(QWidget):
         if d["kind"] == "item" and d["moved"] and d["ikind"] == "cut":
             p.norm_cuts()
         self.spare = False
+        self.drag_span = None
         p.compact_lanes()
         self.relayout()
+        self.win.view_changed()
         self.win.changed()
 
 
@@ -2837,6 +2863,8 @@ class Main(QMainWindow):
         self.preview_mult = 1.0  # "Watch Nx": preview-only playback speed, doesn't affect the export
         self._frame_t = 0.0
         self._seek_target = None
+        self._wp = False
+        self._virt = None       # playing / paused in the black part after the main video: {"t": time, "wall": clock or None}
         self._first_load = False
         self._await_first = False
 
@@ -2952,7 +2980,7 @@ class Main(QMainWindow):
 
     def view_changed(self):
         v0, ln = self.tl.view()
-        d = self.p.dur
+        d = self.tl.span()
         zoomed = bool(d) and ln < d - 1e-6
         self.tl_scroll.setVisible(zoomed)
         if zoomed:
@@ -3174,7 +3202,7 @@ class Main(QMainWindow):
         sc("PgUp", lambda: self.step(-60)); sc("PgDown", lambda: self.step(60))
         sc("=", lambda: self.tl.zoom_by(2, self.cur_time())); sc("+", lambda: self.tl.zoom_by(2, self.cur_time()))
         sc("-", lambda: self.tl.zoom_by(0.5))
-        sc("Home", lambda: self.seek(0)); sc("End", lambda: self.seek(self.p.dur))
+        sc("Home", lambda: self.seek(0)); sc("End", lambda: self.seek(self.p.tdur))
         sc("I", lambda: self.sel_edge("a")); sc("O", lambda: self.sel_edge("b"))
         sc("X", self.cut_selection); sc("Delete", self.delete_active); sc("Backspace", self.delete_active)
         sc("Escape", self.clear_sel)
@@ -3212,6 +3240,7 @@ class Main(QMainWindow):
         for b in (self.b_music, self.b_export, self.b_image, self.b_text, self.b_addvid):
             b.setEnabled(loaded)
         self.tl.relayout()
+        self.view_changed()
         n = len(self.p.musics)
         self.l_music.setText("" if not n else f"{n} song{'s' * (n > 1)} on the Music track. Drag to move, drag the "
                              "ends to trim, right-click to remove.")
@@ -3354,15 +3383,17 @@ class Main(QMainWindow):
         it["x"], it["y"] = cx - w / 2, cy - w * k / 2
         self.view.update()
 
-    def ovl_fill(self, it):
+    def ovl_fill(self, it, push=True):
         """Make a video clip as big as the frame allows, keeping its shape, centred."""
-        self.push_undo()
+        if push:
+            self.push_undo()
         p = self.p
         it["w"] = 1.0
         if p.ovl_h(it) > 1.0:
             it["w"] = 1.0 / p.ovl_h(it)
         self.ovl_center_nopush(it)
-        self.changed()
+        if push:
+            self.changed()
 
     def ovl_center_nopush(self, it):
         it["x"] = (1 - it["w"]) / 2
@@ -3422,8 +3453,8 @@ class Main(QMainWindow):
             a, b = p.sel or (self.cur_time(), self.cur_time() + 5.0)
             if b - a < 0.5:
                 b = a + 5.0
-            if b > p.dur:
-                a, b = max(0.0, a - (b - p.dur)), p.dur
+            if b > p.tdur:
+                a, b = max(0.0, a - (b - p.tdur)), p.tdur
             free = [i for i in range(OVL_MAX_LANES)
                     if not any(o["lane"] == i and o["a"] < b and o["b"] > a for o in p.overlays)]
             lane = free[0] if free else min(OVL_MAX_LANES - 1, max(o["lane"] for o in p.overlays) + 1)
@@ -3538,7 +3569,7 @@ class Main(QMainWindow):
             self.vaplayer = (mp, ao, p.src)
         mp, ao, _ = self.vaplayer
         ao.setVolume(min(1.0, p.vvol))
-        pos = p.from_out(f) if playing and f < p.fin_dur() else None
+        pos = min(p.dur - 0.05, p.from_out(f)) if playing and f < p.out_dur() / p.speed else None
         if pos is None:
             if mp.playbackState() == QMediaPlayer.PlayingState:
                 mp.pause()
@@ -3588,7 +3619,7 @@ class Main(QMainWindow):
         box = QMessageBox(QMessageBox.Question, APP_NAME,
                           f"A video is already open. Where should the new video{'s' * (n > 1)} go?", QMessageBox.NoButton, self)
         add = box.addButton("➕ Add on a new layer (on top)", QMessageBox.AcceptRole)
-        after = box.addButton("⏭ Add after the current video", QMessageBox.AcceptRole)
+        after = box.addButton("⏭ Add after the current video (full size)", QMessageBox.AcceptRole)
         rep_ = box.addButton("Replace the open video", QMessageBox.DestructiveRole) if allow_replace else None
         box.addButton("Cancel", QMessageBox.RejectRole)
         box.setDefaultButton(add)
@@ -3596,7 +3627,7 @@ class Main(QMainWindow):
         if box.clickedButton() is add:
             self.add_clips(fs)
         elif box.clickedButton() is after:
-            self.append_videos(fs)
+            self.add_clips(fs, after=True)
         elif rep_ is not None and box.clickedButton() is rep_:
             self.open_videos(fs)
 
@@ -3608,61 +3639,14 @@ class Main(QMainWindow):
         if fs:
             self.open_or_add(fs, allow_replace=False)
 
-    def append_videos(self, fs):
-        """Add videos after the one that is open. The open video keeps its source times, so every cut, blur, picture,
-        text and song stays exactly where it was; things that covered the whole video are stretched to the new end."""
-        p = self.p
-        fs = sorted(fs, key=natural_key)
-        infos = []
-        for f in fs:
-            try:
-                i = probe(f)
-            except Exception as ex:  # noqa: BLE001
-                return QMessageBox.warning(self, APP_NAME, f"Can't open this file:\n{f}\n\n{ex}")
-            if not i["w"] or i["duration"] <= 0:
-                return QMessageBox.warning(self, APP_NAME, f"This file has no video in it:\n{f}")
-            infos.append(i)
-        allinfo = [p.info] + infos
-        if any(i["hdr"] for i in allinfo) and not clips_match(allinfo):
-            return QMessageBox.warning(self, APP_NAME, "HDR clips can only be joined with other HDR clips recorded the same way.")
-        self.pause()
-        t_now = self.cur_time()
-        d = JoinDialog(self, [p.src] + fs, allinfo)
-        r = d.exec()
-        if r == QDialog.Accepted:
-            try:
-                new = probe(d.result_path)
-            except Exception as ex:  # noqa: BLE001
-                QMessageBox.warning(self, APP_NAME, f"The joined video can't be read:\n{ex}")
-                return d.deleteLater()
-            self.settings.setValue("lastDir", str(Path(fs[0]).parent))
-            old_dur = p.dur
-            self.player.stop()
-            p.src, p.info, p.dur, p.preview = d.result_path, new, new["duration"], None
-            for it in p.blurs + p.overlays:
-                if it["a"] <= 0.01 and it["b"] >= old_dur - 0.05 and not it.get("vid"):
-                    it["b"] = p.dur
-            self.sync_players()
-            self._proxy_tried = False
-            self._resume_t = old_dur
-            self._first_load = True
-            self.view.img = None
-            self.player.setSource(QUrl.fromLocalFile(d.result_path))
-            if new.get("codec") == "av1":
-                QTimer.singleShot(7000, lambda proj=p: self._av1_watchdog(proj))
-            self.changed()
-            self.toast(f"Added {len(fs)} video{'s' * (len(fs) > 1)} after the current one: " + ", ".join(Path(f).name for f in fs))
-            log(f"APPEND videos: {fs} -> {d.result_path} | {old_dur:.1f}s -> {p.dur:.1f}s")
-        elif r == 2:
-            QMessageBox.warning(self, APP_NAME, "Adding the videos failed. Details are in the log.\n\n" + getattr(d, "error", ""))
-        d.deleteLater()
-
-    def add_clips(self, fs):
-        """Each video you add goes on its own new Layer track, on top of the main video: you place it on the preview
-        and set when it shows. The main video stays as it is."""
+    def add_clips(self, fs, after=False):
+        """Each video you add goes on a Layer track: you place it on the preview and set when it shows. It can run past
+        the end of the main video (the project gets longer). after=True starts it where everything else ends,
+        full size, so it plays after the current video."""
         p = self.p
         fs = sorted(fs, key=natural_key)
         added = []
+        start = p.tdur
         for path in fs:
             try:
                 i = probe(path)
@@ -3672,12 +3656,14 @@ class Main(QMainWindow):
             if not i["w"] or i["duration"] <= 0:
                 QMessageBox.warning(self, APP_NAME, f"This file has no video in it:\n{path}")
                 continue
-            a = p.sel[0] if p.sel else self.cur_time()
-            b = min(p.dur, a + i["duration"])
-            if b - a < 0.5:
-                a = max(0.0, p.dur - min(i["duration"], p.dur))
-                b = min(p.dur, a + i["duration"])
+            a = start if after else (p.sel[0] if p.sel else self.cur_time())
+            b = a + i["duration"]
+            start = b
             lane = min(OVL_MAX_LANES - 1, p.ovl_lanes())
+            if after:
+                free = [k for k in range(OVL_MAX_LANES)
+                        if not any(x["lane"] == k and x["a"] < b and x["b"] > a for x in p.overlays)]
+                lane = free[0] if free else lane
             o = {"id": p.new_id(), "a": a, "b": b, "lane": lane, "path": str(path), "name": Path(path).name,
                  "iw": i["w"], "ih": i["h"], "x": 0.0, "y": 0.0, "w": 0.5 if p.H >= p.W else 0.35, "op": 1.0,
                  "vid": True, "dur": i["duration"], "inn": 0.0, "vol": 1.0, "has_a": i["has_audio"],
@@ -3686,6 +3672,8 @@ class Main(QMainWindow):
                 self.push_undo()
             o["x"], o["y"] = (1 - o["w"]) / 2, (1 - p.ovl_h(o)) / 2
             p.overlays.append(o)
+            if after:
+                self.ovl_fill(o, push=False)
             added.append(o)
             self.settings.setValue("lastDir", str(Path(path).parent))
         if added:
@@ -3693,8 +3681,12 @@ class Main(QMainWindow):
             p.active = ("ovl", added[-1]["id"])
             self.sync_vplayers()
             self.changed()
-            self.toast(f"Added {len(added)} video{'s' * (len(added) > 1)} on new Layer track{'s' * (len(added) > 1)} 🎬  "
-                       "Drag it on the video to place it, drag its bar to choose when it shows.")
+            if after:
+                self.seek(added[0]["a"])
+            self.toast(("Added after the current video 🎬  Drag its bar to move it, or past the end to make the video longer."
+                        if after else
+                        f"Added {len(added)} video{'s' * (len(added) > 1)} on new Layer track{'s' * (len(added) > 1)} 🎬  "
+                        "Drag it on the video to place it, drag its bar to choose when it shows (it can go past the end)."))
 
     # ---- video clips on layers: a small player per clip for the preview
     def sync_vplayers(self):
@@ -3835,6 +3827,7 @@ class Main(QMainWindow):
         self.frame_ui_changed(); self.sound_ui_changed()
         self.undo_stack.clear(); self.redo_stack.clear()
         self.view.img = None
+        self._virt = None
         self._frame_t = 0.0
         self._first_load = True
         self.player.setSource(QUrl.fromLocalFile(path))
@@ -3842,7 +3835,7 @@ class Main(QMainWindow):
         self._proxy_tried = False
         if info.get("codec") == "av1":
             QTimer.singleShot(7000, lambda proj=p: self._av1_watchdog(proj))
-        self.l_time.setText(f"0:00.0 / {fmt(p.dur)}")
+        self.l_time.setText(f"0:00.0 / {fmt(p.tdur)}")
         self.changed()
         extra = " · HEVC" if info["codec"] == "hevc" else " · AV1" if info["codec"] == "av1" else ""
         extra += " · HDR (colours get converted on export)" if info["hdr"] else ""
@@ -3963,9 +3956,21 @@ class Main(QMainWindow):
 
     # ---- playback
     def cur_time(self):
+        v = self._virt
+        if v:
+            if v["wall"]:                     # the main video has ended: time keeps running on its own clock
+                now = time.time()
+                v["t"] = min(self.p.tdur, v["t"] + (now - v["wall"]) * min(8.0, self.p.speed * self.preview_mult))
+                v["wall"] = now if v["t"] < self.p.tdur else None
+            return v["t"]
         if self._seek_target is not None:
             return self._seek_target
         return self.player.position() / 1000 if self.p.src else 0.0
+
+    def enter_virtual(self, t, play):
+        self.player.pause()
+        self._virt = {"t": t, "wall": time.time() if play else None}
+        self.b_play.setText("❚❚" if play else "▶")
 
     def on_frame(self, frame):
         if not frame.isValid():
@@ -4053,7 +4058,7 @@ class Main(QMainWindow):
             self.pause_music()
 
     def playing(self):
-        return self.player.playbackState() == QMediaPlayer.PlayingState
+        return self.player.playbackState() == QMediaPlayer.PlayingState or bool(self._virt and self._virt["wall"])
 
     def toggle_play(self):
         p = self.p
@@ -4066,12 +4071,22 @@ class Main(QMainWindow):
         segs = p.keep_segments()
         if not segs:
             return self.toast("Everything is cut out. Press Ctrl+Z to undo.")
+        more = p.tdur > p.dur + 0.05 and t < p.tdur - 0.05          # layers still to play after the main video
+        if self._virt and more:
+            self._virt["wall"] = time.time()
+            return
         if t >= p.dur - 0.05 or (c and c["b"] >= p.dur - 0.02) or self.player.mediaStatus() == QMediaPlayer.EndOfMedia:
+            if more:
+                return self.enter_virtual(max(t, p.dur), True)
             self.seek(segs[0][0])
         self.player.play()
 
     def pause(self):
-        if self.playing():
+        if self._virt and self._virt["wall"]:
+            self.cur_time()
+            self._virt["wall"] = None
+            self.b_play.setText("▶")
+        if self.player.playbackState() == QMediaPlayer.PlayingState:
             self.player.pause()
         self.pause_music()
 
@@ -4088,8 +4103,19 @@ class Main(QMainWindow):
     def seek(self, t):
         if not self.p.src:
             return
-        t = clamp(t, 0, max(0, self.p.dur - 0.01))
-        self.player.setPosition(int(t * 1000))
+        p = self.p
+        t = clamp(t, 0, max(0, p.tdur - 0.01))
+        if t > p.dur and p.tdur > p.dur:          # in the black part after the main video
+            was = bool(self._virt and self._virt["wall"])
+            self._virt = {"t": t, "wall": time.time() if was else None}
+            self.player.setPosition(int(max(0.0, p.dur - 0.05) * 1000))
+        else:
+            if self._virt:
+                was = bool(self._virt["wall"])
+                self._virt = None
+                if was:
+                    self.player.play()
+            self.player.setPosition(int(t * 1000))
         self._seek_target = t
         self.tl.follow(t)
         QTimer.singleShot(120, self._clear_seek)
@@ -4106,16 +4132,30 @@ class Main(QMainWindow):
         if not p.src:
             return
         t = self.cur_time()
+        ext = p.tdur > p.dur + 0.05
+        if self._virt and not ext:
+            self._virt = None
+        if ext and not self._virt and (self.playing() or self._wp) and (
+                t >= p.dur - 0.04 or self.player.mediaStatus() == QMediaPlayer.EndOfMedia):
+            self.enter_virtual(max(t, p.dur), True)         # main video finished: carry on into the layers
+            t = self.cur_time()
+        if self._virt and self._virt["t"] >= p.tdur - 0.001:
+            self.pause()
+        self.b_play.setText("❚❚" if self.playing() else "▶")
+        self._wp = self.player.playbackState() == QMediaPlayer.PlayingState
         if self.playing():
-            c = p.cut_at(t)
+            c = p.cut_at(t) if not self._virt else None
             if c:
                 if c["b"] >= p.dur - 0.02:
-                    self.pause()
+                    if ext:
+                        self.enter_virtual(p.dur, True); t = p.dur
+                    else:
+                        self.pause()
                 else:
                     self.seek(c["b"]); t = c["b"]
             self.tl.follow(t)
             self.tl.update()
-        self.l_time.setText(f"{fmt(t)} / {fmt(p.dur)}")
+        self.l_time.setText(f"{fmt(t)} / {fmt(p.tdur)}")
         self.sync_music(p.fin(t), self.playing())
         self.sync_vaudio(p.fin(t), self.playing())
         self.sync_vclips(t, self.playing())
