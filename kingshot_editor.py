@@ -18,14 +18,14 @@ from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, QPointF, QRect, QRectF, QSettings, QSize, QStandardPaths, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QBrush, QColor, QDesktopServices, QIcon, QImage, QImageReader, QKeySequence,
-                           QPainter, QPalette, QPen, QShortcut, QTransform)
+                           QPainter, QPainterPath, QPalette, QPen, QShortcut, QTransform, QFont, QFontMetrics)
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoFrame, QVideoFrameFormat, QVideoSink
 
 try:
     import numpy as np
 except ImportError:  # only needed for 10-bit preview without a hardware decoder
     np = None
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QInputDialog, QDialog, QFileDialog, QFrame, QHBoxLayout,
                                QLineEdit,
                                QLabel, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea,
                                QScrollBar, QSizePolicy, QSlider, QToolBar, QVBoxLayout, QWidget)
@@ -231,6 +231,36 @@ class ElidedLabel(QLabel):
 
     def minimumSizeHint(self):
         return QSize(20, super().minimumSizeHint().height())
+
+
+def render_text(text, color="#ffffff", box=False):
+    """Draw text into a transparent PNG (so the preview and the export match exactly). Returns (path, width, height)."""
+    import hashlib
+    d = Path(tempfile.gettempdir()) / "KingshotEditorText"
+    d.mkdir(exist_ok=True)
+    path = d / (hashlib.md5(f"{text}|{color}|{box}".encode("utf-8")).hexdigest()[:16] + ".png")
+    font = QFont(); font.setPixelSize(110); font.setBold(True)
+    fm = QFontMetrics(font)
+    lines = text.split("\n")
+    pad = 36
+    w = max(fm.horizontalAdvance(l) for l in lines) + 2 * pad
+    h = fm.height() * len(lines) + 2 * pad
+    img = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
+    img.fill(Qt.transparent)
+    q = QPainter(img)
+    q.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+    if box:
+        q.setPen(Qt.NoPen); q.setBrush(QColor(0, 0, 0, 170)); q.drawRoundedRect(QRectF(0, 0, w, h), 28, 28)
+    for i, l in enumerate(lines):
+        pp = QPainterPath()
+        pp.addText((w - fm.horizontalAdvance(l)) / 2, pad + fm.ascent() + i * fm.height(), font, l)
+        if not box:
+            q.setPen(QPen(QColor(0, 0, 0, 230), 10, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)); q.setBrush(Qt.NoBrush)
+            q.drawPath(pp)
+        q.setPen(Qt.NoPen); q.setBrush(QColor(color)); q.drawPath(pp)
+    q.end()
+    img.save(str(path), "PNG")
+    return str(path), w, h
 
 
 # ---------------------------------------------------------------- project model
@@ -2653,6 +2683,8 @@ class Main(QMainWindow):
         self.b_image = self.tbtn(tb, "🖼 Add image", self.open_images)
         self.b_image.setToolTip("Put a picture, logo or GIF on top of the video. Each one gets a block on an Image track "
                                 "so you choose when it shows. Or drop image files on the window.")
+        self.b_text = self.tbtn(tb, "🔤 Add text", self.add_text)
+        self.b_text.setToolTip("Put text on the video. It gets a block on an Image track, like a picture.")
         self.b_undo = self.tbtn(tb, "↶ Undo", self.undo)
         self.b_redo = self.tbtn(tb, "↷ Redo", self.redo)
         self.tbtn(tb, "📁", lambda: open_folder(yt_ready_dir())).setToolTip("Open the folder your exports go to")
@@ -2855,9 +2887,10 @@ class Main(QMainWindow):
                  "2. <b>Blur (optional):</b> tick <b>Blur tools</b> under the video, then drag a box on it. Its purple bar sets when it shows.<br>"
                  "3. <b>Images:</b> click 🖼 Add image (or drop a picture on the window). Drag it on the video to place it, "
                  "and use its blue bar on an Image track to choose when it shows. More Image tracks appear as you add pictures.<br>"
-                 "4. <b>Music:</b> click 🎵 Add music, or drop songs on the window. Each song gets a "
+                 "4. <b>Text:</b> click 🔤 Add text. It works like a picture: drag it on the video and set when it shows on an Image track.<br>"
+                 "5. <b>Music:</b> click 🎵 Add music, or drop songs on the window. Each song gets a "
                  "block on the Music track.<br>"
-                 "5. <b>Done:</b> click Export for YouTube.<br><br>"
+                 "6. <b>Done:</b> click Export for YouTube.<br><br>"
                  "<b>Recommended</b> export tries your graphics card first: AV1, then HEVC, then H.264. "
                  "If none work, it uses the processor in the same order. "
                  "AV1 and HEVC make smaller files; H.264 plays everywhere.")
@@ -2994,7 +3027,7 @@ class Main(QMainWindow):
             self.c_mspeed.blockSignals(True); self.c_mspeed.setCurrentIndex(i); self.c_mspeed.blockSignals(False)
         self.render_ctx()
         loaded = bool(self.p.src)
-        for b in (self.b_music, self.b_export, self.b_image):
+        for b in (self.b_music, self.b_export, self.b_image, self.b_text):
             b.setEnabled(loaded)
         self.tl.relayout()
         n = len(self.p.musics)
@@ -3036,8 +3069,24 @@ class Main(QMainWindow):
             row.addWidget(self.small_btn("Remove", lambda: self.remove_item("music", it["id"]), danger=True))
             l.addLayout(row)
         elif it and p.active[0] == "ovl":
-            f, l = card("Image")
+            f, l = card("Text" if it.get("txt") else "Image")
             nm = ElidedLabel(it["name"]); nm.setObjectName("mname"); l.addWidget(nm)
+            if it.get("txt"):
+                def edit_words(it=it):
+                    t, ok = QInputDialog.getMultiLineText(self, "Edit text", "Text:", it["txt"]["t"])
+                    if ok and t.strip():
+                        self.text_changed(it, t=t.strip())
+
+                def pick_color(it=it):
+                    c = QColorDialog.getColor(QColor(it["txt"]["color"]), self, "Text colour")
+                    if c.isValid():
+                        self.text_changed(it, color=c.name())
+                row = QHBoxLayout()
+                row.addWidget(self.small_btn("Edit text…", edit_words)); row.addWidget(self.small_btn("Colour…", pick_color))
+                l.addLayout(row)
+                k = QCheckBox("Dark box behind the text"); k.setChecked(it["txt"]["box"]); k.setFocusPolicy(Qt.NoFocus)
+                k.toggled.connect(lambda on, it=it: self.text_changed(it, box=on))
+                l.addWidget(k)
             l.addWidget(self.big(f"{fmt(it['a'])} → {fmt(it['b'])}"))
             l.addWidget(self.dim("Drag the picture on the video to move it, drag its corners to resize. Drag the ends of "
                                  "its blue bar to change when it shows, or drag the bar up / down to use another Image track "
@@ -3056,7 +3105,7 @@ class Main(QMainWindow):
             l.addLayout(row)
             row = QHBoxLayout()
             row.addWidget(self.small_btn("Center it", lambda: self.ovl_center(it)))
-            row.addWidget(self.small_btn("Delete image", lambda: self.remove_item("ovl", it["id"]), danger=True))
+            row.addWidget(self.small_btn("Delete", lambda: self.remove_item("ovl", it["id"]), danger=True))
             l.addLayout(row)
         elif it and p.active[0] == "blur" and self.blur_tools:
             f, l = card("Blur area")
@@ -3132,16 +3181,37 @@ class Main(QMainWindow):
             self.settings.setValue("imageDir", str(Path(fs[0]).parent))
             self.add_images(fs)
 
-    def add_images(self, paths):
+    def add_text(self):
+        if not self.p.src:
+            return self.toast("Open a video first.")
+        txt, ok = QInputDialog.getMultiLineText(self, "Add text", "Type the text (Enter makes a new line):")
+        if not ok or not txt.strip():
+            return
+        path, w, h = render_text(txt.strip())
+        self.add_images([path], txt={"t": txt.strip(), "color": "#ffffff", "box": False}, size=(w, h))
+
+    def text_changed(self, it, **kw):
+        """Re-draw a text picture after its words / colour / box changed; keeps its place and width."""
+        self.push_undo()
+        it["txt"].update(kw)
+        t = it["txt"]
+        path, w, h = render_text(t["t"], t["color"], t["box"])
+        it.update(path=path, iw=w, ih=h, name=t["t"].replace("\n", " ")[:24])
+        self.changed()
+
+    def add_images(self, paths, txt=None, size=None):
         """Each picture becomes a block on an Image track: starts at the playhead (or the selection) and lasts 5 s."""
         p = self.p
         added = []
         for path in paths:
-            rd = QImageReader(path); rd.setAutoTransform(True)
-            sz = rd.size()
-            if not sz.isValid() or sz.width() < 1:
-                im = rd.read()
-                sz = im.size()
+            if size:
+                from PySide6.QtCore import QSize as _QS
+                sz = _QS(*size)
+            else:
+                rd = QImageReader(path); rd.setAutoTransform(True)
+                sz = rd.size()
+                if not sz.isValid() or sz.width() < 1:
+                    sz = rd.read().size()
             if sz.isEmpty():
                 QMessageBox.warning(self, APP_NAME, f"Can't open this picture:\n{path}")
                 continue
@@ -3153,9 +3223,12 @@ class Main(QMainWindow):
             free = [i for i in range(OVL_MAX_LANES)
                     if not any(o["lane"] == i and o["a"] < b and o["b"] > a for o in p.overlays)]
             lane = free[0] if free else min(OVL_MAX_LANES - 1, max(o["lane"] for o in p.overlays) + 1)
-            w = 0.4 if p.H >= p.W else 0.25
+            w = (0.7 if p.H >= p.W else 0.4) if txt else (0.4 if p.H >= p.W else 0.25)
             o = {"id": p.new_id(), "a": a, "b": b, "lane": lane, "path": str(path), "name": Path(path).name,
                  "iw": sz.width(), "ih": sz.height(), "x": 0.0, "y": 0.0, "w": w, "op": 1.0}
+            if txt:
+                o["txt"] = dict(txt)
+                o["name"] = txt["t"].replace("\n", " ")[:24]
             if not added:
                 self.push_undo()
             o["x"], o["y"] = (1 - w) / 2, (1 - p.ovl_h(o)) / 2

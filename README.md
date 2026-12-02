@@ -19,7 +19,7 @@ It installs into `%LOCALAPPDATA%\KingshotEditor` and changes nothing else. Remov
 
 - **Cut** parts out of a video, from seconds to many hours long.
 - **Music**: add your own songs, or paste a YouTube link (Ctrl+V) to add its song. A copyright hint is shown before downloading.
-- **Images**: put pictures, logos, stickers or GIFs on the video with the 🖼 Add image button. Each one gets a block on an Image track (more tracks appear as you add pictures) so you choose exactly when it shows, and you drag it on the preview to place and resize it.
+- **Images and text**: put pictures, logos, stickers, GIFs or text on the video with the 🖼 Add image and 🔤 Add text buttons. Each one gets a block on an Image track (more tracks appear as you add pictures) so you choose exactly when it shows, and you drag it on the preview to place and resize it.
 - **Blur** boxes on the video, with timing and strength (switch on "Blur tools").
 - **Formats**: YouTube Short 9:16, vertical video 9:16, wide video 16:9, or "same size as the video".
 - **Speed** controls for the video and the music.
