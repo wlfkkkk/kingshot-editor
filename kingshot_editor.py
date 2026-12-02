@@ -738,7 +738,9 @@ def build_export(p: Project, out_path, enc="libx265", dec="cpu"):  # noqa: C901
         g.append(f"[v0]fps={fr:.3f}[v0f]")
         cur = "v0f"
     if ext > 0.01:      # layers run past the main video: black frames after it, the layers are drawn on those
-        g.append(f"[{cur}]tpad=stop_mode=add:stop_duration={ext:.3f}:color=black[v0x]")
+        # a real black clip joined on (not tpad): it always has frames, whatever the decoder reports
+        g.append(f"color=c=black:s={W}x{H}:r={fr:.3f}:d={ext:.3f},format=yuv420p,setsar=1[blk]")
+        g.append(f"[{cur}][blk]concat=n=2:v=1:a=0[v0x]")
         cur = "v0x"
     for i, b in enumerate(p.blurs):
         oa, ob = p.to_out(b["a"]), p.to_out(b["b"])       # blur times on the final timeline
@@ -855,6 +857,7 @@ def build_export(p: Project, out_path, enc="libx265", dec="cpu"):  # noqa: C901
     args += ["-filter_complex", ";".join(g), "-map", "[vout]", "-map", f"[{aout}]",
              *encoder_args(enc, total, W, H, p.target_bitrate()), "-max_muxing_queue_size", "4096",
              "-c:a", "aac", "-b:a", f"{clamp(info.get('abr') or 192000, 128000, 320000) // 1000}k", "-ar", "48000", "-movflags", "+faststart",
+             *(["-r", f"{fr:.3f}"] if (ext > 0.01 or p.overlays) and sp == 1 else []),
              "-t", f"{total:.3f}", "-progress", "pipe:1", "-nostats", str(out_path)]
     return args, total
 

@@ -2,7 +2,7 @@
 
 ## 1.2
 
-- Fixed: a video layer placed after the main video now exports its frames (the picture no longer ends with the main video, and the frame rate is kept).
+- Fixed: a video layer placed after the main video now exports its frames (real black clip joined on, frame rate pinned).
 - New: **🖼 Add image**. Put a picture, logo, sticker or GIF on top of the video (or drop image files on the window).
 - Each picture gets a block on an **Image track**. Drag its ends to choose when it shows, drag it up or down to move it to another track (higher tracks are on top). More Image tracks appear as you add pictures.
 - New: **🔤 Add text**. Type text, pick its colour, optionally a dark box behind it. It lives on the Image tracks like a picture.
