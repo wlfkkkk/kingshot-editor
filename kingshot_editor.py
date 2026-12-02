@@ -1417,20 +1417,26 @@ class Timeline(QWidget):
 
     def snap_to(self, vals, it, d):
         """Closest snap point (0, the main video's end, the playhead, other layers' edges) to any of the times in vals,
-        within 10 pixels. Returns (how far to move, the snap time) or None."""
+        within 18 pixels. Returns (how far to move, the snap time) or None."""
         p = self.p
         pts = [0.0, p.dur, d.get("ph0", 0.0)]
         for o in p.overlays:
             if o is not it:
                 pts += [o["a"], o["b"]]
         x0, w = self.area()
-        tol = 10 / max(1, w) * self.view()[1]
+        per_px = self.view()[1] / max(1, w)
+        prev = d.get("snap_pt")
+        if prev is not None:          # sticky: once snapped it holds until you pull clearly away (30 px)
+            for v in vals:
+                if abs(prev - v) <= 30 * per_px:
+                    return (prev - v, prev)
         best = None
         for v in vals:
             for pt in pts:
                 dl = pt - v
-                if abs(dl) <= tol and (best is None or abs(dl) < abs(best[0])):
+                if abs(dl) <= 18 * per_px and (best is None or abs(dl) < abs(best[0])):
                     best = (dl, pt)
+        d["snap_pt"] = best[1] if best else None
         return best
 
     def mouseMoveEvent(self, e):
@@ -1530,22 +1536,15 @@ class Timeline(QWidget):
                 it["b"] = it["a"] + ln
                 self.win.seek(it["a"])
                 if ovl:
-                    # Sliding sideways never changes track. Only a clear, deliberate move up or down does, and a brand
-                    # new track needs an extra push below the last one (at most one new track per drag).
+                    # Sliding sideways never changes track. Only a clear drag up or down moves a clip to another EXISTING
+                    # track. New tracks are never made by dragging: right-click > "Move to a new track".
                     raw = (pos.y() - d["y0"]) / (self.TRACK + self.GAP)
                     lane = d["lane0"]
-                    if abs(raw) >= 0.75:
+                    if abs(raw) >= 0.85:
                         lane = d["lane0"] + (int(raw + 0.5) if raw > 0 else -int(-raw + 0.5))
-                        lane = int(clamp(lane, 0, d["nl0"]))
-                        if lane == d["nl0"] and raw < (d["nl0"] - d["lane0"]) + 0.6:
-                            lane = d["nl0"] - 1
-                    want_spare = False         # moving into the new track creates it, no extra empty track
-                    if lane >= OVL_MAX_LANES:
-                        lane = OVL_MAX_LANES - 1
-                    if lane != it["lane"] or want_spare != self.spare:
+                        lane = int(clamp(lane, 0, max(0, d["nl0"] - 1)))
+                    if lane != it["lane"]:
                         it["lane"] = lane
-                        self.spare = want_spare
-                        self.relayout()
             self.win.changed(light=True)
 
     def mousePressEvent(self, e):
@@ -1570,6 +1569,8 @@ class Timeline(QWidget):
             p.active = (kind, it["id"])
             self.spare = False
             ph0 = self.win.cur_time()
+            if kind == "ovl" and not self.vlen:
+                self.drag_span = p.tdur      # freeze the time scale for the whole drag: it used to change under the cursor
             if kind in ("blur", "ovl") and not (it["a"] <= self.win.cur_time() < it["b"]):
                 self.win.seek(it["a"])
             self._drag = {"kind": "item", "it": it, "ikind": kind, "mode": mode, "t0": t, "x0": pos.x(),
@@ -1609,6 +1610,7 @@ class Timeline(QWidget):
             menu.addAction("Make it last the whole video", lambda: self.win.blur_range(it, 0, p.dur))
         elif kind == "ovl":
             menu.addAction("🗑  Remove " + ("video clip" if it.get("vid") else "picture"), lambda: self.win.remove_item("ovl", it["id"]))
+            menu.addAction("⬇  Move to a new track", lambda: self.win.ovl_new_track(it))
             if not it.get("vid"):
                 menu.addAction("Show it the whole video", lambda: self.win.blur_range(it, 0, p.dur))
             menu.addAction("Start at the playhead", lambda: self.win.blur_range(it, min(self.win.cur_time(), it["b"] - .05), it["b"]))
@@ -3339,6 +3341,17 @@ class Main(QMainWindow):
         it["w"] = w
         it["x"], it["y"] = cx - w / 2, cy - w * k / 2
         self.view.update()
+
+    def ovl_new_track(self, it):
+        p = self.p
+        n = p.ovl_lanes()
+        if sum(1 for o in p.overlays if o["lane"] == it["lane"]) <= 1:
+            return self.toast("It is already alone on its track.")
+        if n >= OVL_MAX_LANES:
+            return self.toast("That's the most tracks there can be.")
+        self.push_undo()
+        it["lane"] = n
+        self.changed()
 
     def ovl_fill(self, it, push=True):
         """Make a video clip as big as the frame allows, keeping its shape, centred."""
