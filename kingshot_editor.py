@@ -3577,7 +3577,25 @@ class Main(QMainWindow):
     def open_video(self):
         fs, _ = QFileDialog.getOpenFileNames(self, "Open video (pick several to join them one after another)", self.last_dir(),
                                              "Videos (*.mp4 *.mov *.mkv *.m4v *.webm *.avi *.hevc *.av1 *.ivf *.ts *.mts *.m2ts);;All files (*)")
-        self.open_videos(fs)
+        if fs:
+            self.open_or_add(fs)
+
+    def open_or_add(self, fs):
+        """With a video already open, never replace it silently: ask, and 'add on a new layer' is the default."""
+        if not self.p.src:
+            return self.open_videos(fs)
+        n = len(fs)
+        box = QMessageBox(QMessageBox.Question, APP_NAME,
+                          f"A video is already open. What should happen with the new video{'s' * (n > 1)}?", QMessageBox.NoButton, self)
+        add = box.addButton("➕ Add on a new layer", QMessageBox.AcceptRole)
+        rep_ = box.addButton("Replace the open video", QMessageBox.DestructiveRole)
+        box.addButton("Cancel", QMessageBox.RejectRole)
+        box.setDefaultButton(add)
+        box.exec()
+        if box.clickedButton() is add:
+            self.add_clips(fs)
+        elif box.clickedButton() is rep_:
+            self.open_videos(fs)
 
     def add_video_dialog(self):
         if not self.p.src:
@@ -3887,7 +3905,7 @@ class Main(QMainWindow):
                 return self.toast("Open a video first.")
             self.add_songs(audio)
         elif self.p.src:
-            self.add_clips(urls)            # a video is already open: new ones go on their own Layer tracks
+            self.open_or_add(urls)          # a video is already open: ask, default = new Layer track
         else:
             self.open_videos(urls)
 
