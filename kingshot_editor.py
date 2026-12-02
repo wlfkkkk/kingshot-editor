@@ -2721,7 +2721,11 @@ class Main(QMainWindow):
             self.c_preview.addItem("Watch 1×" if v == 1 else f"Watch {v:g}×", v)
         self.c_preview.currentIndexChanged.connect(self.preview_speed_changed)
         self.l_time = QLabel("0:00.0 / 0:00.0"); self.l_time.setObjectName("time")
-        tr.addWidget(self.b_play); tr.addWidget(self.c_preview); tr.addWidget(self.l_time); tr.addStretch()
+        self.b_cut = QPushButton("✂ Cut out"); self.b_cut.setFocusPolicy(Qt.NoFocus)
+        self.b_cut.setToolTip("Remove the selected part from the video (X). Drag on the blue Video track to select a part, "
+                              "or press this with nothing selected to start a 1 s selection at the playhead.")
+        self.b_cut.clicked.connect(self.cut_button)
+        tr.addWidget(self.b_play); tr.addWidget(self.b_cut); tr.addWidget(self.c_preview); tr.addWidget(self.l_time); tr.addStretch()
         self.k_blur = QCheckBox("Blur tools"); self.k_blur.setFocusPolicy(Qt.NoFocus)
         self.k_blur.setToolTip("Show the Blur track and let you drag blur boxes on the video")
         self.k_blur.setChecked(self.blur_tools)
@@ -2883,7 +2887,7 @@ class Main(QMainWindow):
 
     def show_help(self):
         howto = ("<b>How to</b><br>"
-                 "1. <b>Cut:</b> drag on the blue timeline to select a part, then press <b>X</b>.<br>"
+                 "1. <b>Cut:</b> drag on the blue timeline to select a part, then click <b>✂ Cut out</b> (or press <b>X</b>). Works in the middle of the video too. Drag the red block's ends to adjust, right-click it to put it back.<br>"
                  "2. <b>Blur (optional):</b> tick <b>Blur tools</b> under the video, then drag a box on it. Its purple bar sets when it shows.<br>"
                  "3. <b>Images:</b> click 🖼 Add image (or drop a picture on the window). Drag it on the video to place it, "
                  "and use its blue bar on an Image track to choose when it shows. More Image tracks appear as you add pictures.<br>"
@@ -3756,6 +3760,20 @@ class Main(QMainWindow):
             p.sel = (p.sel[0] if p.sel and p.sel[0] < t - .05 else 0, t)
         p.active = None
         self.changed()
+
+    def cut_button(self):
+        p = self.p
+        if not p.src:
+            return
+        if not p.sel:
+            t = self.cur_time()
+            a = min(t, max(0.0, p.dur - 1.0))
+            p.sel = (a, min(p.dur, a + 1.0))
+            p.active = None
+            self.changed()
+            return self.toast("1 s selected. Change it with I / O (start / end at the playhead) or by dragging on the Video "
+                              "track, then click ✂ Cut out again.")
+        self.cut_selection()
 
     def cut_selection(self):
         p = self.p
