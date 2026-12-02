@@ -731,8 +731,14 @@ def build_export(p: Project, out_path, enc="libx265", dec="cpu"):  # noqa: C901
     else:
         g.append(f"[vc]{pre}{fg}{'' if no_pad else f',pad={W}:{H}:{px}:{py}:black'}[v0]")
     cur = "v0"
+    if ext > 0.01 or p.overlays:
+        # GPU decoders (cuvid) can hand over frames with no known frame rate: tpad would then add zero frames
+        # and the encoder would fall back to 25 fps. Pin the real rate first.
+        fr = info.get("fps", 30) or 30
+        g.append(f"[v0]fps={fr:.3f}[v0f]")
+        cur = "v0f"
     if ext > 0.01:      # layers run past the main video: black frames after it, the layers are drawn on those
-        g.append(f"[v0]tpad=stop_mode=add:stop_duration={ext:.3f}:color=black[v0x]")
+        g.append(f"[{cur}]tpad=stop_mode=add:stop_duration={ext:.3f}:color=black[v0x]")
         cur = "v0x"
     for i, b in enumerate(p.blurs):
         oa, ob = p.to_out(b["a"]), p.to_out(b["b"])       # blur times on the final timeline
