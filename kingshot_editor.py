@@ -1180,7 +1180,7 @@ class VideoView(QWidget):
 
 # ---------------------------------------------------------------- timeline
 class Timeline(QWidget):
-    LBL, RULER, TRACK, GAP = 58, 20, 34, 6
+    LBL, RULER, TRACK, GAP = 76, 20, 34, 6
 
     def __init__(self, win):
         super().__init__()
@@ -1203,6 +1203,17 @@ class Timeline(QWidget):
         """The Blur lane only exists while 'Blur tools' is ticked; picture lanes appear once a picture is added."""
         n = self.ovl_base() + self.p.ovl_lanes(self.spare)
         self.setFixedHeight(self.RULER + n * (self.TRACK + self.GAP) + 4)
+
+    def x_btn(self, lane):
+        lr = self.lane_rect(lane)
+        return QRectF(self.LBL - 22, lr.center().y() - 9, 18, 18)
+
+    def x_hit(self, pos):
+        """The lane number of the Layer track whose ✕ is under pos, else None."""
+        for i in range(self.p.ovl_lanes()):
+            if self.x_btn(self.ovl_base() + i).adjusted(-3, -3, 3, 3).contains(pos):
+                return i
+        return None
 
     def ovl_base(self):
         """Lane number of the first picture track."""
@@ -1292,6 +1303,14 @@ class Timeline(QWidget):
         for lane, name in names:
             lr = self.lane_rect(lane)
             q.drawText(QRectF(6, lr.top(), self.LBL - 8, lr.height()), Qt.AlignVCenter, name)
+            if lane >= self.ovl_base():      # ✕ on a Layer track's label removes the track (Ctrl+Z brings it back)
+                xr = self.x_btn(lane)
+                q.setPen(Qt.NoPen); q.setBrush(QColor(255, 90, 95, 60)); q.drawRoundedRect(xr, 4, 4)
+                q.setPen(QPen(QColor("#ff8a8e"), 2, Qt.SolidLine, Qt.RoundCap))
+                c = xr.center()
+                q.drawLine(QPointF(c.x() - 4, c.y() - 4), QPointF(c.x() + 4, c.y() + 4))
+                q.drawLine(QPointF(c.x() - 4, c.y() + 4), QPointF(c.x() + 4, c.y() - 4))
+                q.setPen(QColor(C_DIM))
             q.setPen(Qt.NoPen)
             q.setBrush(QColor(C_PANEL2))
             q.drawRoundedRect(lr, 6, 6)
@@ -1449,6 +1468,8 @@ class Timeline(QWidget):
         d = self._drag
         p = self.p
         if not d:
+            if p.dur and self.x_hit(pos) is not None:
+                return self.setCursor(Qt.PointingHandCursor)
             _, _, mode = self.item_at(pos) if p.dur else (None, None, None)
             if p.dur and self.trim_at(pos):
                 mode = "a"
@@ -1558,6 +1579,9 @@ class Timeline(QWidget):
             return
         self.win.pause()
         pos = e.position()
+        i = self.x_hit(pos)
+        if i is not None:
+            return self.win.remove_track(i)
         t = self.t_of(pos.x())
         if pos.y() < self.RULER:
             self._drag = {"kind": "scrub"}
@@ -1616,6 +1640,9 @@ class Timeline(QWidget):
         elif kind == "ovl":
             menu.addAction("🗑  Remove " + ("video clip" if it.get("vid") else "picture"), lambda: self.win.remove_item("ovl", it["id"]))
             menu.addAction("⬇  Move to a new track", lambda: self.win.ovl_new_track(it))
+            nn = sum(1 for o in p.overlays if o["lane"] == it["lane"])
+            menu.addAction(f"✕  Remove this whole track (Layer {it['lane'] + 1}, {nn} item{'s' * (nn > 1)})",
+                           lambda ln=it["lane"]: self.win.remove_track(ln))
             if not it.get("vid"):
                 menu.addAction("Show it the whole video", lambda: self.win.blur_range(it, 0, p.dur))
             menu.addAction("Start at the playhead", lambda: self.win.blur_range(it, min(self.win.cur_time(), it["b"] - .05), it["b"]))

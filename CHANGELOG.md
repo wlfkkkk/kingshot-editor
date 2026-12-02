@@ -10,6 +10,7 @@
 - New: **several videos at once**. Pick several in 📂 Open video (Ctrl or Shift click) or drop them on the window: the first is the main video and every other one goes straight onto its own Layer track, one after another. Nothing is joined or re-encoded.
 - New: **➕ Add video** (or drop video files on the window while a video is open). Each added video goes on its own new Layer track after the current end. Slide its bar anywhere, drag it on the preview to place and resize it (or "Fill the frame"), trim its ends and set its volume. Its sound is mixed in. The main video is never replaced.
 - The timeline keeps free room after the last layer, so layers can be dragged **past the end of the main video** easily: the project gets longer, shows black with the layers after the main video, and the export includes it.
+- Each Layer track has a red **✕** at the left end of its row that removes the track with its items (Ctrl+Z undoes it). Also in the right-click menu.
 - Image tracks are now called **Layers**. Sliding a layer sideways never changes its track, and dragging never creates a track: use right-click > **Move to a new track**. The time scale no longer shifts under the mouse while you drag.
 - Layers **snap** (and stay snapped) to each other's edges, the main video's end, the start and the playhead (white dashed line), so clips line up seamlessly. Hold Alt to move without snapping.
 - Drag the picture on the preview to place it, drag its corners to resize. The side panel has Size and Opacity.
