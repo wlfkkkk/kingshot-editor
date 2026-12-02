@@ -8,7 +8,7 @@
 - New: **✂ Cut out** button under the video (next to Play). Select a part on the Video track, click it, and that part is removed, also from the middle of the video.
 - Image tracks only show while they're in use. Right-click an Image track to remove it.
 - New: **several videos at once**. Pick several in 📂 Open video (Ctrl or Shift click) and they are joined one after another, in name order, into one video to edit. Clips recorded with the same settings are joined without re-encoding, so there is no quality loss.
-- New: **➕ Add video** (or drop video files on the window while a video is open). Each added video goes on its own new Layer track, on top of the main video. Drag it on the preview to place and resize it (or "Fill the frame"), drag the ends of its bar to trim it and choose when it shows, and set its volume. Its sound is mixed in. The main video is never replaced. If you use 📂 Open video or drop a file while a video is open, you are asked first: add on a new layer (default) or replace.
+- New: **➕ Add video** (or drop video files on the window while a video is open). Each added video goes on its own new Layer track, on top of the main video. Drag it on the preview to place and resize it (or "Fill the frame"), drag the ends of its bar to trim it and choose when it shows, and set its volume. Its sound is mixed in. The main video is never replaced. If you use 📂 Open video or drop a file while a video is open, you are asked first: add on a new layer (on top), add after the current video, or replace. Adding after the current video keeps your cuts, images, text and music where they are.
 - Image tracks are now called **Layers**.
 - Drag the picture on the preview to place it, drag its corners to resize. The side panel has Size and Opacity.
 

@@ -3580,30 +3580,82 @@ class Main(QMainWindow):
         if fs:
             self.open_or_add(fs)
 
-    def open_or_add(self, fs):
+    def open_or_add(self, fs, allow_replace=True):
         """With a video already open, never replace it silently: ask, and 'add on a new layer' is the default."""
         if not self.p.src:
             return self.open_videos(fs)
         n = len(fs)
         box = QMessageBox(QMessageBox.Question, APP_NAME,
-                          f"A video is already open. What should happen with the new video{'s' * (n > 1)}?", QMessageBox.NoButton, self)
-        add = box.addButton("➕ Add on a new layer", QMessageBox.AcceptRole)
-        rep_ = box.addButton("Replace the open video", QMessageBox.DestructiveRole)
+                          f"A video is already open. Where should the new video{'s' * (n > 1)} go?", QMessageBox.NoButton, self)
+        add = box.addButton("➕ Add on a new layer (on top)", QMessageBox.AcceptRole)
+        after = box.addButton("⏭ Add after the current video", QMessageBox.AcceptRole)
+        rep_ = box.addButton("Replace the open video", QMessageBox.DestructiveRole) if allow_replace else None
         box.addButton("Cancel", QMessageBox.RejectRole)
         box.setDefaultButton(add)
         box.exec()
         if box.clickedButton() is add:
             self.add_clips(fs)
-        elif box.clickedButton() is rep_:
+        elif box.clickedButton() is after:
+            self.append_videos(fs)
+        elif rep_ is not None and box.clickedButton() is rep_:
             self.open_videos(fs)
 
     def add_video_dialog(self):
         if not self.p.src:
             return self.open_video()
-        fs, _ = QFileDialog.getOpenFileNames(self, "Add videos to the end (you can pick several)", self.last_dir(),
+        fs, _ = QFileDialog.getOpenFileNames(self, "Add videos (you can pick several)", self.last_dir(),
                                              "Videos (*.mp4 *.mov *.mkv *.m4v *.webm *.avi *.hevc *.av1 *.ivf *.ts *.mts *.m2ts);;All files (*)")
         if fs:
-            self.add_clips(fs)
+            self.open_or_add(fs, allow_replace=False)
+
+    def append_videos(self, fs):
+        """Add videos after the one that is open. The open video keeps its source times, so every cut, blur, picture,
+        text and song stays exactly where it was; things that covered the whole video are stretched to the new end."""
+        p = self.p
+        fs = sorted(fs, key=natural_key)
+        infos = []
+        for f in fs:
+            try:
+                i = probe(f)
+            except Exception as ex:  # noqa: BLE001
+                return QMessageBox.warning(self, APP_NAME, f"Can't open this file:\n{f}\n\n{ex}")
+            if not i["w"] or i["duration"] <= 0:
+                return QMessageBox.warning(self, APP_NAME, f"This file has no video in it:\n{f}")
+            infos.append(i)
+        allinfo = [p.info] + infos
+        if any(i["hdr"] for i in allinfo) and not clips_match(allinfo):
+            return QMessageBox.warning(self, APP_NAME, "HDR clips can only be joined with other HDR clips recorded the same way.")
+        self.pause()
+        t_now = self.cur_time()
+        d = JoinDialog(self, [p.src] + fs, allinfo)
+        r = d.exec()
+        if r == QDialog.Accepted:
+            try:
+                new = probe(d.result_path)
+            except Exception as ex:  # noqa: BLE001
+                QMessageBox.warning(self, APP_NAME, f"The joined video can't be read:\n{ex}")
+                return d.deleteLater()
+            self.settings.setValue("lastDir", str(Path(fs[0]).parent))
+            old_dur = p.dur
+            self.player.stop()
+            p.src, p.info, p.dur, p.preview = d.result_path, new, new["duration"], None
+            for it in p.blurs + p.overlays:
+                if it["a"] <= 0.01 and it["b"] >= old_dur - 0.05 and not it.get("vid"):
+                    it["b"] = p.dur
+            self.sync_players()
+            self._proxy_tried = False
+            self._resume_t = old_dur
+            self._first_load = True
+            self.view.img = None
+            self.player.setSource(QUrl.fromLocalFile(d.result_path))
+            if new.get("codec") == "av1":
+                QTimer.singleShot(7000, lambda proj=p: self._av1_watchdog(proj))
+            self.changed()
+            self.toast(f"Added {len(fs)} video{'s' * (len(fs) > 1)} after the current one: " + ", ".join(Path(f).name for f in fs))
+            log(f"APPEND videos: {fs} -> {d.result_path} | {old_dur:.1f}s -> {p.dur:.1f}s")
+        elif r == 2:
+            QMessageBox.warning(self, APP_NAME, "Adding the videos failed. Details are in the log.\n\n" + getattr(d, "error", ""))
+        d.deleteLater()
 
     def add_clips(self, fs):
         """Each video you add goes on its own new Layer track, on top of the main video: you place it on the preview
