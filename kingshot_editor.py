@@ -1212,7 +1212,12 @@ class Timeline(QWidget):
         return self.LBL, self.width() - self.LBL - 6
 
     def span(self):
-        return self.drag_span or self.p.tdur
+        """Length of time the timeline shows. Once there are layers it keeps free room after the end, so a layer can be
+        dragged past the end of everything."""
+        if self.drag_span:
+            return self.drag_span
+        p = self.p
+        return p.tdur + (clamp(p.tdur * 0.3, 15.0, 300.0) if p.overlays and p.tdur else 0.0)
 
     def view(self):
         d = self.span()
@@ -1494,8 +1499,8 @@ class Timeline(QWidget):
             ovl = d["ikind"] == "ovl"
             if ovl and mode in ("move", "b") and not self.vlen:
                 x0_, w_ = self.area()
-                cur_span = self.drag_span or p.tdur
-                if pos.x() > x0_ + w_ - 36 and it["b"] >= cur_span * 0.9:
+                cur_span = self.drag_span or self.span()
+                if pos.x() > x0_ + w_ - 36 and it["b"] >= cur_span * 0.85:
                     # pushing a layer against the right edge: make room (the view zooms out) and carry on from here
                     self.drag_span = cur_span * 1.5
                     t = self.t_of(pos.x())
@@ -1570,7 +1575,7 @@ class Timeline(QWidget):
             self.spare = False
             ph0 = self.win.cur_time()
             if kind == "ovl" and not self.vlen:
-                self.drag_span = p.tdur      # freeze the time scale for the whole drag: it used to change under the cursor
+                self.drag_span = self.span()      # freeze the time scale for the whole drag: it used to change under the cursor
             if kind in ("blur", "ovl") and not (it["a"] <= self.win.cur_time() < it["b"]):
                 self.win.seek(it["a"])
             self._drag = {"kind": "item", "it": it, "ikind": kind, "mode": mode, "t0": t, "x0": pos.x(),
