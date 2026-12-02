@@ -7,6 +7,7 @@
 - New: **🔤 Add text**. Type text, pick its colour, optionally a dark box behind it. It lives on the Image tracks like a picture.
 - New: **✂ Cut out** button under the video (next to Play). Select a part on the Video track, click it, and that part is removed, also from the middle of the video.
 - Image tracks only show while they're in use. Right-click an Image track to remove it.
+- New: **several videos at once**. Pick several in 📂 Open video (Ctrl or Shift click) or drop them on the window and they are joined one after another, in name order, into one video to edit. Clips recorded with the same settings are joined without re-encoding, so there is no quality loss.
 - Drag the picture on the preview to place it, drag its corners to resize. The side panel has Size and Opacity.
 
 ## 1.1

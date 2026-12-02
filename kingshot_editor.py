@@ -131,12 +131,13 @@ def probe(path):
             except ValueError:
                 fps = 30.0
             info.update(w=w, h=h, rot=rot, codec=s.get("codec_name", ""), fps=fps if 1 < fps < 241 else 30.0,
-                        hdr=s.get("color_transfer") in ("smpte2084", "arib-std-b67"))
+                        hdr=s.get("color_transfer") in ("smpte2084", "arib-std-b67"), pix=s.get("pix_fmt", ""))
             if not info["duration"] and s.get("duration"):
                 info["duration"] = float(s["duration"])
             info["vbr"] = int(s.get("bit_rate") or 0)
         elif s.get("codec_type") == "audio":
             info["has_audio"] = True
+            info.setdefault("asr", int(s.get("sample_rate") or 0)); info.setdefault("ach", int(s.get("channels") or 0))
             info["abr"] = info["abr"] or int(s.get("bit_rate") or 0)
     if not info["vbr"] and fmt_br:       # MKV/WebM often only list the total bitrate
         info["vbr"] = max(0, fmt_br - info["abr"])
@@ -919,6 +920,7 @@ class VideoView(QWidget):
             q.drawText(self.rect(), Qt.AlignCenter,
                        "🎬\n\nOpen a video\n\nClick “Open video” or drag a video file onto this window.\n"
                        "MP4 / MOV / MKV / WebM (H.264, HEVC or AV1), from a few seconds up to many hours.\n"
+                       "Pick or drop several videos at once to join them one after another.\n"
                        "Export as a YouTube Short (1080×1920) or a normal YouTube video (1920×1080).")
             return
         r = self.out_rect()
@@ -1979,6 +1981,111 @@ class ProxyDialog(QDialog):
             self.reject()
 
 
+JOINED = APP_DIR.parent / "joined"          # several clips joined into one file for editing
+
+
+def clean_joined():
+    try:
+        for f in JOINED.iterdir():
+            shutil.rmtree(f, ignore_errors=True) if f.is_dir() else f.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def natural_key(path):
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", Path(path).name)]
+
+
+def clips_match(infos):
+    k = lambda i: (i["codec"], i["w"], i["h"], round(i.get("fps", 30), 2), i["has_audio"], i.get("rot", 0), i["hdr"],
+                   i.get("pix"), i.get("asr"), i.get("ach"))
+    return all(k(i) == k(infos[0]) for i in infos)
+
+
+def join_command(paths, infos, out, copy):
+    """Join clips one after another. copy=True: no re-encoding at all (clips recorded with the same settings),
+    so quality is untouched and it takes seconds. Otherwise re-encode once at a very high quality, on the GPU if there is one."""
+    tail = ["-progress", "pipe:1", "-nostats", str(out)]
+    has_a = any(i["has_audio"] for i in infos)
+    if copy:
+        lst = Path(out).with_suffix(".txt")
+        lst.write_text("".join("file '" + str(Path(p).resolve()).replace("\\", "/").replace("'", "'\\''") + "'\n" for p in paths),
+                       encoding="utf-8")
+        return [FFMPEG, "-y", "-hide_banner", "-f", "concat", "-safe", "0", "-i", str(lst), "-map", "0:v:0",
+                *(["-map", "0:a:0"] if has_a else []), "-c", "copy", "-movflags", "+faststart", *tail]
+    W, H, fps = infos[0]["w"] // 2 * 2, infos[0]["h"] // 2 * 2, infos[0].get("fps", 30)
+    args, g, cat = [FFMPEG, "-y", "-hide_banner"], [], ""
+    for i, (p, inf) in enumerate(zip(paths, infos)):
+        args += ["-i", str(p)]
+        g.append(f"[{i}:v]scale={W}:{H}:force_original_aspect_ratio=decrease:flags=lanczos,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,"
+                 f"setsar=1,fps={fps:.3f},format=yuv420p[v{i}]")
+        cat += f"[v{i}]"
+        if has_a:
+            g.append(f"[{i}:a]aresample=48000,aformat=channel_layouts=stereo[a{i}]" if inf["has_audio"] else
+                     f"anullsrc=r=48000:cl=stereo,atrim=duration={inf['duration']:.3f}[a{i}]")
+            cat += f"[a{i}]"
+    g.append(f"{cat}concat=n={len(paths)}:v=1:a={1 if has_a else 0}[vo]" + ("[ao]" if has_a else ""))
+    enc = (["-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "15", "-b:v", "0"]
+           if nvidia_present() and have_encoder("hevc_nvenc") else ["-c:v", "libx264", "-crf", "12", "-preset", "fast"])
+    return [*args, "-filter_complex", ";".join(g), "-map", "[vo]", *(["-map", "[ao]", "-c:a", "aac", "-b:a", "256k"] if has_a else []),
+            *enc, "-movflags", "+faststart", *tail]
+
+
+class JoinDialog(QDialog):
+    """Joins the clips you picked into one video, in order, so they can be edited together."""
+
+    def __init__(self, parent, paths, infos):
+        super().__init__(parent)
+        self.setWindowTitle("Joining your videos")
+        self.setModal(True)
+        self.setMinimumWidth(460)
+        self.result_path, self.ex = "", None
+        self.paths, self.infos = paths, infos
+        self.total = sum(i["duration"] for i in infos)
+        d = JOINED / str(int(time.time()))
+        d.mkdir(parents=True, exist_ok=True)
+        self.copy = clips_match(infos)
+        self.out = d / f"{Path(paths[0]).stem[:50]} + {len(paths) - 1} more.mp4"
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel(f"<b>Joining {len(paths)} videos, one after another</b>"))
+        note = ("They match, so nothing is re-encoded: no quality is lost." if self.copy else
+                "They have different sizes or settings, so they are joined once at very high quality.")
+        n = QLabel(note); n.setWordWrap(True); n.setStyleSheet(f"color:{C_DIM}"); lay.addWidget(n)
+        self.bar = QProgressBar(); self.bar.setRange(0, 1000); self.bar.setTextVisible(False)
+        self.eta = QLabel("Starting…")
+        lay.addWidget(self.bar); lay.addWidget(self.eta)
+        row = QHBoxLayout(); row.addStretch()
+        b = QPushButton("Cancel"); b.clicked.connect(self.cancel); row.addWidget(b); lay.addLayout(row)
+        keep_awake(True)
+        self.ex = Exporter(join_command(paths, infos, self.out, self.copy), max(1.0, self.total))
+        self.ex.progress.connect(self.on_progress)
+        self.ex.done.connect(self.finished_)
+        self.ex.start()
+
+    def on_progress(self, f, speed):
+        self.bar.setValue(int(f * 1000))
+        left = (1 - f) * self.total / speed if speed > 0.01 else None
+        self.eta.setText(f"{f * 100:.0f}%" + (f"  ·  about {dur_words(left)} left" if left else ""))
+
+    def cancel(self):
+        if self.ex:
+            self.ex.cancel()
+        self.reject()
+
+    def finished_(self, code, tail):
+        keep_awake(False)
+        if self.ex.cancelled:
+            self.out.unlink(missing_ok=True)
+            return
+        if code == 0 and self.out.exists() and self.out.stat().st_size > 1000:
+            self.result_path = str(self.out)
+            self.accept()
+        else:
+            self.out.unlink(missing_ok=True)
+            self.error = tail
+            self.done(2)
+
+
 def purge_song_files(paths):
     """Delete YouTube songs the app downloaded. Only files inside the app's own download folders."""
     left = []
@@ -2661,6 +2768,7 @@ class Main(QMainWindow):
         QTimer.singleShot(5000, self.updater.check)       # quiet check a few seconds after start
         clean_download_leftovers()
         clean_previews()
+        clean_joined()
         # manual blur boxes are an extra: hidden until "Blur tools" is ticked (remembered)
         self.blur_tools = str(self.settings.value("blurTools", "false")).lower() in ("true", "1")
         self.setWindowTitle(APP_NAME)
@@ -3391,10 +3499,35 @@ class Main(QMainWindow):
         return self.settings.value("lastDir", str(Path.home() / "Videos"))
 
     def open_video(self):
-        f, _ = QFileDialog.getOpenFileName(self, "Open video", self.last_dir(),
-                                           "Videos (*.mp4 *.mov *.mkv *.m4v *.webm *.avi *.hevc *.av1 *.ivf *.ts *.mts *.m2ts);;All files (*)")
-        if f:
-            self.load_video(f)
+        fs, _ = QFileDialog.getOpenFileNames(self, "Open video (pick several to join them one after another)", self.last_dir(),
+                                             "Videos (*.mp4 *.mov *.mkv *.m4v *.webm *.avi *.hevc *.av1 *.ivf *.ts *.mts *.m2ts);;All files (*)")
+        self.open_videos(fs)
+
+    def open_videos(self, fs):
+        """One video opens as usual. Several are joined one after another (in name order) into one video to edit."""
+        if len(fs) <= 1:
+            return self.load_video(fs[0]) if fs else None
+        fs = sorted(fs, key=natural_key)
+        infos = []
+        for f in fs:
+            try:
+                i = probe(f)
+            except Exception as ex:  # noqa: BLE001
+                return QMessageBox.warning(self, APP_NAME, f"Can't open this file:\n{f}\n\n{ex}")
+            if not i["w"] or i["duration"] <= 0:
+                return QMessageBox.warning(self, APP_NAME, f"This file has no video in it:\n{f}")
+            infos.append(i)
+        if any(i["hdr"] for i in infos) and not clips_match(infos):
+            return QMessageBox.warning(self, APP_NAME, "HDR clips can only be joined with other HDR clips recorded the same way.")
+        self.pause()
+        d = JoinDialog(self, fs, infos)
+        r = d.exec()
+        if r == QDialog.Accepted:
+            self.load_video(d.result_path)
+            self.toast(f"Joined {len(fs)} videos in this order: " + ", ".join(Path(f).name for f in fs))
+        elif r == 2:
+            QMessageBox.warning(self, APP_NAME, "Joining the videos failed. Details are in the log.\n\n" + getattr(d, "error", ""))
+        d.deleteLater()
 
     def show_music_menu(self):
         if not self.p.src:
@@ -3577,7 +3710,7 @@ class Main(QMainWindow):
                 return self.toast("Open a video first.")
             self.add_songs(audio)
         else:
-            self.load_video(urls[0])
+            self.open_videos(urls)
 
     # ---- playback
     def cur_time(self):
