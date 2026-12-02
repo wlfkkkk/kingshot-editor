@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2
+
+- New: **🖼 Add image**. Put a picture, logo, sticker or GIF on top of the video (or drop image files on the window).
+- Each picture gets a block on an **Image track**. Drag its ends to choose when it shows, drag it up or down to move it to another track (higher tracks are on top). More Image tracks appear as you add pictures.
+- Drag the picture on the preview to place it, drag its corners to resize. The side panel has Size and Opacity.
+
 ## 1.1
 
 - New: **⚙ Settings** button. Pick the folder the Open video window starts in, and the folder exports are saved to.

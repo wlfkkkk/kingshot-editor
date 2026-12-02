@@ -1,6 +1,6 @@
 """Kingshot Editor - a tiny video editor for YouTube Shorts (1080x1920).
 
-Cut parts out, blur areas, add music, export. Preview uses Qt Multimedia,
+Cut parts out, blur areas, add pictures, add music, export. Preview uses Qt Multimedia,
 export uses FFmpeg (handles AV1, HEVC / H.265, HDR iPhone clips, etc.).
 """
 import copy
@@ -17,7 +17,7 @@ import traceback
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, QPointF, QRect, QRectF, QSettings, QSize, QStandardPaths, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import (QBrush, QColor, QDesktopServices, QIcon, QImage, QKeySequence,
+from PySide6.QtGui import (QBrush, QColor, QDesktopServices, QIcon, QImage, QImageReader, QKeySequence,
                            QPainter, QPalette, QPen, QShortcut, QTransform)
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoFrame, QVideoFrameFormat, QVideoSink
 
@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFil
 
 APP_NAME = "Kingshot Editor"
 UPDATE_REPO = "wlfkkkk/kingshot-editor"   # public GitHub repo: latest.json + kingshot_editor.py on main = the update
-APP_VERSION = "1.1"     # bump on every release: shown in the ? window, used by the installer
+APP_VERSION = "1.2"     # bump on every release: shown in the ? window, used by the installer
 FORMATS = {   # key: (width, height, label)
     "short": (1080, 1920, "YouTube Short · 9:16 (max 3 min)"),
     "tall": (1080, 1920, "YouTube video · 9:16 vertical"),
@@ -71,6 +71,9 @@ def _log_crash(et, ev, tb):
 C_BG, C_PANEL, C_PANEL2, C_LINE = "#0f1218", "#171b24", "#1e2330", "#2a3040"
 C_TEXT, C_DIM, C_ACCENT = "#e8ebf2", "#8b93a7", "#4f8cff"
 C_CUT, C_BLUR, C_PH, C_MUSIC = QColor("#ff5a5f"), QColor("#a78bfa"), QColor("#ffd84a"), QColor("#34d399")
+C_OVL = QColor("#38bdf8")      # picture / sticker overlays
+OVL_MAX_LANES = 4              # picture tracks on the timeline
+IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")
 
 
 # ---------------------------------------------------------------- helpers
@@ -238,8 +241,9 @@ class Project:
         self.dur = 0.0
         self.cuts = []      # {id,a,b}
         self.blurs = []     # {id,a,b,x,y,w,h,s}  box in 0..1 of the output frame
+        self.overlays = []  # {id,a,b,lane,path,name,iw,ih,x,y,w,op}  picture on top of the video; x,y = top-left and w = width, all 0..1 of the output frame
         self.sel = None     # (a,b)
-        self.active = None  # ("cut"|"blur", id)
+        self.active = None  # ("cut"|"blur"|"ovl"|"music", id)
         self.strength = 6
         self.frame, self.pos, self.zoom = "blurbg", 0.5, 1.0
         self.format = "short"
@@ -307,10 +311,20 @@ class Project:
             self.active = None
 
     def item(self, kind, id_):
-        for it in {"cut": self.cuts, "blur": self.blurs, "music": self.musics}[kind]:
+        for it in {"cut": self.cuts, "blur": self.blurs, "music": self.musics, "ovl": self.overlays}[kind]:
             if it["id"] == id_:
                 return it
         return None
+
+    def ovl_h(self, o):
+        """Height of a picture as a fraction of the output frame height (its shape is kept)."""
+        return o["w"] * self.W * o["ih"] / max(1, o["iw"]) / self.H
+
+    def ovl_lanes(self):
+        """Picture tracks shown on the timeline: none until a picture exists, then one spare empty track."""
+        if not self.overlays:
+            return 0
+        return min(OVL_MAX_LANES, max(2, max(o["lane"] for o in self.overlays) + 2))
 
     def active_item(self):
         return self.item(*self.active) if self.active else None
@@ -386,10 +400,10 @@ class Project:
         return g
 
     def snapshot(self):
-        return copy.deepcopy((self.cuts, self.blurs, self.musics, self.mspeed))
+        return copy.deepcopy((self.cuts, self.blurs, self.musics, self.mspeed, self.overlays))
 
     def restore(self, snap):
-        self.cuts, self.blurs, self.musics, self.mspeed = copy.deepcopy(snap)
+        self.cuts, self.blurs, self.musics, self.mspeed, self.overlays = copy.deepcopy(snap)
         if self.active and not self.active_item():
             self.active = None
 
@@ -595,7 +609,7 @@ def decode_plan(p, enc):
     if (codec in NV_DEC and len(p.keep_segments()) <= 3 and not info.get("hdr")
             and nvidia_present() and have_decoder(NV_DEC[codec])):
         sw, sh, cx, cy, px, py, cw, ch = export_geometry(p)
-        if (enc.endswith("_nvenc") and len(p.keep_segments()) == 1 and not p.blurs and p.frame != "blurbg"
+        if (enc.endswith("_nvenc") and len(p.keep_segments()) == 1 and not p.blurs and not p.overlays and p.frame != "blurbg"
                 and (cw, ch, cx, cy) == (sw, sh, 0, 0) and (px, py, cw, ch) == (0, 0, W, H)
                 and have_filter("scale_cuda")):
             modes.append("gpu")
@@ -684,6 +698,24 @@ def build_export(p: Project, out_path, enc="libx265", dec="cpu"):  # noqa: C901
         g.append(f"[c{i}]crop={bw}:{bh}:{bx}:{by},gblur=sigma={blur_sigma(b['s']) * min(W, H) / 1080:.1f}:steps=2[b{i}]")
         g.append(f"[m{i}][b{i}]overlay={bx}:{by}:enable='between(t,{oa:.3f},{ob:.3f})'[w{i}]")
         cur = f"w{i}"
+    for i, o in sorted(enumerate(p.overlays), key=lambda iv: (iv[1]["lane"], iv[0])):    # higher track = on top
+        oa, ob = p.to_out(o["a"]), p.to_out(o["b"])
+        if ob - oa < 0.01 or not Path(o["path"]).exists():
+            continue
+        pw = max(2, ev(o["w"] * W))
+        ph = max(2, ev(pw * o["ih"] / max(1, o["iw"])))
+        ox, oy = ev(o["x"] * W), ev(o["y"] * H)
+        gif = Path(o["path"]).suffix.lower() == ".gif"
+        args += (["-ignore_loop", "0"] if gif else ["-loop", "1", "-framerate", "30"]) + ["-i", str(o["path"])]
+        f = f"[{n_in}:v]format=rgba,scale={pw}:{ph}:flags=lanczos"
+        if o.get("op", 1) < 0.995:
+            f += f",colorchannelmixer=aa={o['op']:.2f}"
+        if gif:
+            f += f",setpts=PTS-STARTPTS+{oa:.3f}/TB"
+        g.append(f + f"[ov{i}]")
+        g.append(f"[{cur}][ov{i}]overlay={ox}:{oy}:enable='between(t,{oa:.3f},{ob:.3f})':eof_action=pass[wo{i}]")
+        cur = f"wo{i}"
+        n_in += 1
     sp = p.speed
     if sp != 1:     # speed-up: faster timestamps, keep a sane frame rate
         g.append(f"[{cur}]setpts=PTS/{sp},fps={min(60.0, info.get('fps', 30) * sp):.3f}[vs]")
@@ -747,11 +779,40 @@ class VideoView(QWidget):
         self.setMinimumSize(240, 300)
         self.setMouseTracking(True)
         self._drag = None
+        self._icache = {}     # picture overlays: (path) -> full image, and scaled copies
         self.setFocusPolicy(Qt.NoFocus)
 
     @property
     def p(self):
         return self.win.p
+
+    def ovl_image(self, o, pw=None, ph=None):
+        """The picture of an overlay (first frame for GIFs), optionally scaled to pw x ph and cached."""
+        key = (o["path"], pw, ph)
+        im = self._icache.get(key)
+        if im is None:
+            if len(self._icache) > 40:
+                self._icache.clear()
+            base = self._icache.get((o["path"], None, None))
+            if base is None:
+                rd = QImageReader(o["path"]); rd.setAutoTransform(True)
+                base = rd.read()
+                if not base.isNull():
+                    base = base.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+                self._icache[(o["path"], None, None)] = base
+            im = base
+            if pw and not base.isNull():
+                im = base.scaled(pw, ph, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+                self._icache[key] = im
+        return im
+
+    def shown_overlays(self, t):
+        return sorted((o for o in self.p.overlays if o["a"] <= t < o["b"]), key=lambda o: o["lane"])
+
+    def ovl_box(self, o, r=None):
+        r = r or self.out_rect()
+        w = o["w"] * r.width()
+        return QRectF(r.left() + o["x"] * r.width(), r.top() + o["y"] * r.height(), w, w * o["ih"] / max(1, o["iw"]))
 
     def out_rect(self):
         m = 12
@@ -800,6 +861,15 @@ class VideoView(QWidget):
             small = small.scaled(max(1, int(br.width() / k * 2)), max(1, int(br.height() / k * 2)),
                                  Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
             q.drawImage(QRectF(br), small)
+        for o in self.shown_overlays(t):          # pictures go on top of the video and its blurs
+            pw = max(1, round(o["w"] * cw))
+            ph = max(1, round(pw * o["ih"] / max(1, o["iw"])))
+            im = self.ovl_image(o, pw, ph)
+            if im.isNull():
+                continue
+            q.setOpacity(o.get("op", 1.0))
+            q.drawImage(QPointF(o["x"] * cw, o["y"] * ch), im)
+        q.setOpacity(1.0)
         q.end()
         return comp
 
@@ -820,6 +890,16 @@ class VideoView(QWidget):
         q.drawImage(r, self.compose(r, t))
         q.setRenderHint(QPainter.Antialiasing)
         act = p.active[1] if p.active and p.active[0] == "blur" else None
+        oact = p.active[1] if p.active and p.active[0] == "ovl" else None
+        for o in self.shown_overlays(t):
+            br = self.ovl_box(o, r)
+            if o["id"] == oact:
+                q.setPen(QPen(C_OVL, 2)); q.setBrush(Qt.NoBrush); q.drawRect(br)
+                q.setBrush(QColor("white"))
+                for c in self.corners(br).values():
+                    q.drawRoundedRect(QRectF(c.x() - 6, c.y() - 6, 12, 12), 3, 3)
+            else:
+                q.setPen(QPen(QColor(56, 189, 248, 150), 1, Qt.DashLine)); q.setBrush(Qt.NoBrush); q.drawRect(br)
         for b in (p.blurs if self.win.blur_tools else []):
             if not (b["a"] <= t < b["b"]):
                 continue
@@ -864,9 +944,53 @@ class VideoView(QWidget):
                 return b, "move"
         return None, None
 
+    def ovl_hit(self, pos):
+        """A picture under the mouse: its resize corners (when picked) or its body."""
+        t = self.win.cur_time()
+        r = self.out_rect()
+        p = self.p
+        act = p.active_item() if p.active and p.active[0] == "ovl" else None
+        if act and act["a"] <= t < act["b"]:
+            for k, c in self.corners(self.ovl_box(act, r)).items():
+                if abs(c.x() - pos.x()) <= 9 and abs(c.y() - pos.y()) <= 9:
+                    return act, k
+        for o in reversed(self.shown_overlays(t)):
+            if self.ovl_box(o, r).contains(pos):
+                return o, "move"
+        return None, None
+
+    def ovl_drag(self, d, pos):
+        o, org = d["b"], d["o"]
+        nx, ny = self.norm(pos)
+        if not d["moved"]:
+            if abs(nx - d["x0"]) + abs(ny - d["y0"]) < 0.004:
+                return
+            d["moved"] = True
+            self.win.push_undo()
+        p = self.p
+        k = o["ih"] / max(1, o["iw"]) * p.W / p.H          # height / width, in fractions of the frame
+        if d["mode"] == "move":
+            o["x"] = clamp(org["x"] + nx - d["x0"], -org["w"] * 0.8, 1 - org["w"] * 0.2)
+            o["y"] = clamp(org["y"] + ny - d["y0"], -org["w"] * k * 0.8, 1 - org["w"] * k * 0.2)
+        else:                                                # resize from a corner, the opposite corner stays put
+            h = d["mode"]
+            ax = org["x"] + (org["w"] if h[1] == "l" else 0)
+            ay = org["y"] + (org["w"] * k if h[0] == "t" else 0)
+            nw = clamp(abs(nx - ax), 0.03, 3.0)
+            o["w"] = nw
+            o["x"] = ax if h[1] == "r" else ax - nw
+            o["y"] = ay if h[0] == "b" else ay - nw * k
+        self.update()
+
     def mouseMoveEvent(self, e):
         pos = e.position()
+        if self._drag and self._drag.get("ovl"):
+            return self.ovl_drag(self._drag, pos)
         if not self._drag:
+            o, h = self.ovl_hit(pos) if self.p.src else (None, None)
+            if o:
+                return self.setCursor({"tl": Qt.SizeFDiagCursor, "br": Qt.SizeFDiagCursor, "tr": Qt.SizeBDiagCursor,
+                                       "bl": Qt.SizeBDiagCursor, "move": Qt.SizeAllCursor}[h])
             b, h = self.hit(pos) if self.p.src else (None, None)
             self.setCursor({"tl": Qt.SizeFDiagCursor, "br": Qt.SizeFDiagCursor, "tr": Qt.SizeBDiagCursor,
                             "bl": Qt.SizeBDiagCursor, "move": Qt.SizeAllCursor}.get(
@@ -910,7 +1034,17 @@ class VideoView(QWidget):
         if e.button() != Qt.LeftButton or not self.p.src:
             return
         self.win.pause()
+        nx, ny = self.norm(e.position())
+        o, h = self.ovl_hit(e.position())
+        if o:
+            self.p.active = ("ovl", o["id"])
+            self._drag = {"ovl": True, "mode": h, "b": o, "o": dict(o), "x0": nx, "y0": ny, "moved": False}
+            self.win.changed()
+            return
         if not self.win.blur_tools:      # blur drawing is off until 'Blur tools' is ticked
+            if self.p.active and self.p.active[0] == "ovl":
+                self.p.active = None
+                self.win.changed()
             return
         nx, ny = self.norm(e.position())
         b, h = self.hit(e.position())
@@ -926,6 +1060,10 @@ class VideoView(QWidget):
         if not d:
             return
         p = self.p
+        if d.get("ovl"):
+            if d["moved"]:
+                self.win.changed()
+            return
         if d["mode"] == "new":
             if not d["moved"]:
                 if p.active:
@@ -967,9 +1105,13 @@ class Timeline(QWidget):
         return self.win.p
 
     def relayout(self):
-        """The Blur lane only exists while 'Blur tools' is ticked."""
-        n = 3 if getattr(self.win, "blur_tools", False) else 2
+        """The Blur lane only exists while 'Blur tools' is ticked; picture lanes appear once a picture is added."""
+        n = self.ovl_base() + self.p.ovl_lanes()
         self.setFixedHeight(self.RULER + n * (self.TRACK + self.GAP) + 4)
+
+    def ovl_base(self):
+        """Lane number of the first picture track."""
+        return 3 if getattr(self.win, "blur_tools", False) else 2
 
     def area(self):
         return self.LBL, self.width() - self.LBL - 6
@@ -1029,7 +1171,7 @@ class Timeline(QWidget):
         return QRectF(x0, y, w, self.TRACK)
 
     def item_rect(self, kind, it):
-        lr = self.lane_rect({"cut": 0, "music": 1, "blur": 2}[kind])
+        lr = self.lane_rect(self.ovl_base() + it["lane"] if kind == "ovl" else {"cut": 0, "music": 1, "blur": 2}[kind])
         a, b = self.p.music_span(it) if kind == "music" else (it["a"], it["b"])
         x1, x2 = self.x_of(a), self.x_of(b)
         pad = 0 if kind == "cut" else 3
@@ -1042,7 +1184,9 @@ class Timeline(QWidget):
         p = self.p
         q.setPen(QColor(C_DIM))
         f = q.font(); f.setPointSize(9); q.setFont(f)
-        for lane, name in ((0, "Video"), (1, "Music"), (2, "Blur"))[:3 if self.win.blur_tools else 2]:
+        names = [(0, "Video"), (1, "Music")] + ([(2, "Blur")] if self.win.blur_tools else [])
+        names += [(self.ovl_base() + i, f"Image {i + 1}") for i in range(p.ovl_lanes())]
+        for lane, name in names:
             lr = self.lane_rect(lane)
             q.drawText(QRectF(6, lr.top(), self.LBL - 8, lr.height()), Qt.AlignVCenter, name)
             q.setPen(Qt.NoPen)
@@ -1064,7 +1208,8 @@ class Timeline(QWidget):
             q.setPen(QColor(C_DIM)); q.drawText(QRectF(x - 30, 0, 60, self.RULER - 5), Qt.AlignCenter, fmt(t, step >= 1))
             t += step
         act = p.active or (None, None)
-        for kind, items, col in (("cut", p.cuts, C_CUT), ("blur", p.blurs, C_BLUR), ("music", p.musics, C_MUSIC)):
+        for kind, items, col in (("cut", p.cuts, C_CUT), ("blur", p.blurs, C_BLUR), ("music", p.musics, C_MUSIC),
+                                 ("ovl", p.overlays, C_OVL)):
             for it in (items if kind != "blur" or self.win.blur_tools else []):
                 r = self.item_rect(kind, it)
                 if kind == "cut":
@@ -1074,11 +1219,13 @@ class Timeline(QWidget):
                     q.drawRect(r)
                 elif kind == "blur":
                     q.setPen(QPen(col, 1)); q.setBrush(QColor(167, 139, 250, 140)); q.drawRoundedRect(r, 5, 5)
+                elif kind == "ovl":
+                    q.setPen(QPen(col, 1)); q.setBrush(QColor(56, 189, 248, 120)); q.drawRoundedRect(r, 5, 5)
                 else:
                     q.setPen(QPen(col, 1)); q.setBrush(QColor(52, 211, 153, 110)); q.drawRoundedRect(r, 5, 5)
                 if r.width() > 60:
                     q.setPen(QColor("white"))
-                    label = {"cut": "✂ cut", "blur": "▦ blur"}.get(kind) or "♪ " + it["name"]
+                    label = {"cut": "✂ cut", "blur": "▦ blur"}.get(kind) or (("🖼 " if kind == "ovl" else "♪ ") + it["name"])
                     q.drawText(r.adjusted(12, 0, -12, 0), Qt.AlignCenter,
                                q.fontMetrics().elidedText(label, Qt.ElideRight, int(r.width() - 24)))
                 q.setPen(QPen(QColor(255, 255, 255, 190), 3, Qt.SolidLine, Qt.RoundCap))
@@ -1148,7 +1295,8 @@ class Timeline(QWidget):
         return t
 
     def item_at(self, pos):
-        for kind, items in (("cut", self.p.cuts), ("blur", self.p.blurs), ("music", self.p.musics)):
+        for kind, items in (("cut", self.p.cuts), ("blur", self.p.blurs), ("music", self.p.musics),
+                            ("ovl", self.p.overlays)):
             if kind == "blur" and not self.win.blur_tools:
                 continue
             for it in reversed(items):
@@ -1225,6 +1373,12 @@ class Timeline(QWidget):
                 it["a"] = clamp(d["a0"] + dt, 0, p.dur - ln)
                 it["b"] = it["a"] + ln
                 self.win.seek(it["a"])
+                if d["ikind"] == "ovl":          # dragging up / down moves a picture to another track
+                    lane = int((pos.y() - self.RULER - 2) // (self.TRACK + self.GAP)) - self.ovl_base()
+                    lane = int(clamp(lane, 0, min(OVL_MAX_LANES, p.ovl_lanes()) - 1))
+                    if lane != it["lane"]:
+                        it["lane"] = lane
+                        self.relayout()
             self.win.changed(light=True)
 
     def mousePressEvent(self, e):
@@ -1247,7 +1401,7 @@ class Timeline(QWidget):
         kind, it, mode = self.item_at(pos)
         if it:
             p.active = (kind, it["id"])
-            if kind == "blur" and not (it["a"] <= self.win.cur_time() < it["b"]):
+            if kind in ("blur", "ovl") and not (it["a"] <= self.win.cur_time() < it["b"]):
                 self.win.seek(it["a"])
             self._drag = {"kind": "item", "it": it, "ikind": kind, "mode": mode, "t0": t, "x0": pos.x(),
                           "moved": False}
@@ -1277,6 +1431,11 @@ class Timeline(QWidget):
         if kind == "blur":
             menu.addAction("🗑  Remove blur", lambda: self.win.remove_item("blur", it["id"]))
             menu.addAction("Make it last the whole video", lambda: self.win.blur_range(it, 0, p.dur))
+        elif kind == "ovl":
+            menu.addAction("🗑  Remove picture", lambda: self.win.remove_item("ovl", it["id"]))
+            menu.addAction("Show it the whole video", lambda: self.win.blur_range(it, 0, p.dur))
+            menu.addAction("Start at the playhead", lambda: self.win.blur_range(it, min(self.win.cur_time(), it["b"] - .05), it["b"]))
+            menu.addAction("End at the playhead", lambda: self.win.blur_range(it, it["a"], max(self.win.cur_time(), it["a"] + .05)))
         elif kind == "cut":
             menu.addAction("↩  Put this part back", lambda: self.win.remove_item("cut", it["id"]))
         else:
@@ -1364,7 +1523,7 @@ def project_summary(p):
     try:
         return (f"src={p.src} {p.W}x{p.H} dur={p.dur:.1f}s format={p.format} speed={p.speed:g} mspeed={p.mspeed:g} "
                 f"quality={getattr(p, 'quality', '?')} cuts={[(round(c['a'], 2), round(c['b'], 2)) for c in p.cuts]} "
-                f"blurs={len(p.blurs)} songs={[Path(m.get('path', '?')).name for m in p.musics]}")
+                f"blurs={len(p.blurs)} pictures={len(p.overlays)} songs={[Path(m.get('path', '?')).name for m in p.musics]}")
     except Exception as ex:  # noqa: BLE001
         return f"(summary failed: {ex})"
 
@@ -2491,6 +2650,9 @@ class Main(QMainWindow):
         self.yt_bar.hide()
         self.b_music.installEventFilter(self)
         self.yt_bg = None
+        self.b_image = self.tbtn(tb, "🖼 Add image", self.open_images)
+        self.b_image.setToolTip("Put a picture, logo or GIF on top of the video. Each one gets a block on an Image track "
+                                "so you choose when it shows. Or drop image files on the window.")
         self.b_undo = self.tbtn(tb, "↶ Undo", self.undo)
         self.b_redo = self.tbtn(tb, "↷ Redo", self.redo)
         self.tbtn(tb, "📁", lambda: open_folder(yt_ready_dir())).setToolTip("Open the folder your exports go to")
@@ -2691,9 +2853,11 @@ class Main(QMainWindow):
         howto = ("<b>How to</b><br>"
                  "1. <b>Cut:</b> drag on the blue timeline to select a part, then press <b>X</b>.<br>"
                  "2. <b>Blur (optional):</b> tick <b>Blur tools</b> under the video, then drag a box on it. Its purple bar sets when it shows.<br>"
-                 "3. <b>Music:</b> click 🎵 Add music, or drop songs on the window. Each song gets a "
+                 "3. <b>Images:</b> click 🖼 Add image (or drop a picture on the window). Drag it on the video to place it, "
+                 "and use its blue bar on an Image track to choose when it shows. More Image tracks appear as you add pictures.<br>"
+                 "4. <b>Music:</b> click 🎵 Add music, or drop songs on the window. Each song gets a "
                  "block on the Music track.<br>"
-                 "4. <b>Done:</b> click Export for YouTube.<br><br>"
+                 "5. <b>Done:</b> click Export for YouTube.<br><br>"
                  "<b>Recommended</b> export tries your graphics card first: AV1, then HEVC, then H.264. "
                  "If none work, it uses the processor in the same order. "
                  "AV1 and HEVC make smaller files; H.264 plays everywhere.")
@@ -2701,7 +2865,7 @@ class Main(QMainWindow):
                 (", .", "One frame back / forward"), ("PgUp PgDn", "Back / forward 1 minute"),
                 ("Mouse wheel", "Zoom the timeline (Shift: scroll)"), ("+ −", "Zoom the timeline"),
                 ("I / O", "Selection starts / ends here"), ("X", "Cut out the selection"),
-                ("Del", "Remove the picked cut, blur or song"), ("Right-click", "Remove things on the timeline"),
+                ("Del", "Remove the picked cut, blur, image or song"), ("Right-click", "Remove things on the timeline"),
                 ("Ctrl+Z / Ctrl+Y", "Undo / redo"), ("Esc", "Clear selection"),
                 ("Ctrl+O / Ctrl+E", "Open / export"))
         table = "<table cellspacing=4>" + "".join(
@@ -2806,7 +2970,7 @@ class Main(QMainWindow):
     # ---- state
     def push_undo(self):
         log(f"edit: {sys._getframe(1).f_code.co_name} | before: cuts={len(self.p.cuts)} blurs={len(self.p.blurs)} "
-            f"songs={len(self.p.musics)} speed={self.p.speed:g} mspeed={self.p.mspeed:g}")
+            f"pictures={len(self.p.overlays)} songs={len(self.p.musics)} speed={self.p.speed:g} mspeed={self.p.mspeed:g}")
         self.undo_stack.append(self.p.snapshot())
         del self.undo_stack[:-200]
         self.redo_stack.clear()
@@ -2830,8 +2994,9 @@ class Main(QMainWindow):
             self.c_mspeed.blockSignals(True); self.c_mspeed.setCurrentIndex(i); self.c_mspeed.blockSignals(False)
         self.render_ctx()
         loaded = bool(self.p.src)
-        for b in (self.b_music, self.b_export):
+        for b in (self.b_music, self.b_export, self.b_image):
             b.setEnabled(loaded)
+        self.tl.relayout()
         n = len(self.p.musics)
         self.l_music.setText("" if not n else f"{n} song{'s' * (n > 1)} on the Music track. Drag to move, drag the "
                              "ends to trim, right-click to remove.")
@@ -2869,6 +3034,29 @@ class Main(QMainWindow):
             row = QHBoxLayout()
             row.addWidget(self.small_btn("Move to playhead", lambda: self.music_to_playhead(it)))
             row.addWidget(self.small_btn("Remove", lambda: self.remove_item("music", it["id"]), danger=True))
+            l.addLayout(row)
+        elif it and p.active[0] == "ovl":
+            f, l = card("Image")
+            nm = ElidedLabel(it["name"]); nm.setObjectName("mname"); l.addWidget(nm)
+            l.addWidget(self.big(f"{fmt(it['a'])} → {fmt(it['b'])}"))
+            l.addWidget(self.dim("Drag the picture on the video to move it, drag its corners to resize. Drag the ends of "
+                                 "its blue bar to change when it shows, or drag the bar up / down to use another Image track "
+                                 "(higher tracks are on top)."))
+            s, _ = self.slider_row(l, "Size", 3, 200, int(round(it["w"] * 100)), lambda v: f"{v}%")
+            s.sliderPressed.connect(self.push_undo)
+            s.valueChanged.connect(lambda v, it=it: self.ovl_size(it, v / 100))
+            s, _ = self.slider_row(l, "Opacity", 5, 100, int(round(it.get("op", 1.0) * 100)), lambda v: f"{v}%")
+            s.sliderPressed.connect(self.push_undo)
+            s.valueChanged.connect(lambda v, it=it: (it.__setitem__("op", v / 100), self.view.update()))
+            row = QHBoxLayout()
+            for text, fn in (("Whole video", lambda: self.blur_range(it, 0, p.dur)),
+                             ("Start here", lambda: self.blur_range(it, min(self.cur_time(), it["b"] - .05), it["b"])),
+                             ("End here", lambda: self.blur_range(it, it["a"], max(self.cur_time(), it["a"] + .05)))):
+                row.addWidget(self.small_btn(text, fn))
+            l.addLayout(row)
+            row = QHBoxLayout()
+            row.addWidget(self.small_btn("Center it", lambda: self.ovl_center(it)))
+            row.addWidget(self.small_btn("Delete image", lambda: self.remove_item("ovl", it["id"]), danger=True))
             l.addLayout(row)
         elif it and p.active[0] == "blur" and self.blur_tools:
             f, l = card("Blur area")
@@ -2918,6 +3106,67 @@ class Main(QMainWindow):
         if danger:
             b.setObjectName("danger")
         return b
+
+    def ovl_size(self, it, w):
+        """Resize a picture around its centre."""
+        k = it["ih"] / max(1, it["iw"]) * self.p.W / self.p.H
+        cx, cy = it["x"] + it["w"] / 2, it["y"] + it["w"] * k / 2
+        it["w"] = w
+        it["x"], it["y"] = cx - w / 2, cy - w * k / 2
+        self.view.update()
+
+    def ovl_center(self, it):
+        self.push_undo()
+        it["x"] = (1 - it["w"]) / 2
+        it["y"] = (1 - self.p.ovl_h(it)) / 2
+        self.changed()
+
+    def open_images(self):
+        if not self.p.src:
+            return self.toast("Open a video first.")
+        fs, _ = QFileDialog.getOpenFileNames(
+            self, "Add pictures (you can pick several)",
+            self.settings.value("imageDir", self.settings.value("lastDir", str(Path.home() / "Pictures"))),
+            "Pictures (*.png *.jpg *.jpeg *.webp *.bmp *.gif);;All files (*)")
+        if fs:
+            self.settings.setValue("imageDir", str(Path(fs[0]).parent))
+            self.add_images(fs)
+
+    def add_images(self, paths):
+        """Each picture becomes a block on an Image track: starts at the playhead (or the selection) and lasts 5 s."""
+        p = self.p
+        added = []
+        for path in paths:
+            rd = QImageReader(path); rd.setAutoTransform(True)
+            sz = rd.size()
+            if not sz.isValid() or sz.width() < 1:
+                im = rd.read()
+                sz = im.size()
+            if sz.isEmpty():
+                QMessageBox.warning(self, APP_NAME, f"Can't open this picture:\n{path}")
+                continue
+            a, b = p.sel or (self.cur_time(), self.cur_time() + 5.0)
+            if b - a < 0.5:
+                b = a + 5.0
+            if b > p.dur:
+                a, b = max(0.0, a - (b - p.dur)), p.dur
+            free = [i for i in range(OVL_MAX_LANES)
+                    if not any(o["lane"] == i and o["a"] < b and o["b"] > a for o in p.overlays)]
+            lane = free[0] if free else min(OVL_MAX_LANES - 1, max(o["lane"] for o in p.overlays) + 1)
+            w = 0.4 if p.H >= p.W else 0.25
+            o = {"id": p.new_id(), "a": a, "b": b, "lane": lane, "path": str(path), "name": Path(path).name,
+                 "iw": sz.width(), "ih": sz.height(), "x": 0.0, "y": 0.0, "w": w, "op": 1.0}
+            if not added:
+                self.push_undo()
+            o["x"], o["y"] = (1 - w) / 2, (1 - p.ovl_h(o)) / 2
+            p.overlays.append(o)
+            added.append(o)
+        if added:
+            p.sel = None
+            p.active = ("ovl", added[-1]["id"])
+            self.changed()
+            self.toast(f"Added {len(added)} picture{'s' * (len(added) > 1)} 🖼  Drag it on the video to place it, "
+                       "drag its blue bar to choose when it shows.")
 
     def blur_range(self, it, a, b):
         self.push_undo(); it["a"], it["b"] = a, b; self.changed()
@@ -3221,6 +3470,11 @@ class Main(QMainWindow):
         urls = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
         if not urls:
             return
+        pics = [f for f in urls if Path(f).suffix.lower() in IMG_EXTS]
+        if pics and len(pics) == len(urls):
+            if not self.p.src:
+                return self.toast("Open a video first.")
+            return self.add_images(pics)
         audio = [f for f in urls if Path(f).suffix.lower() in (".mp3", ".m4a", ".wav", ".ogg", ".aac", ".flac",
                                                                ".opus", ".wma")]
         if audio:
@@ -3452,6 +3706,8 @@ class Main(QMainWindow):
         elif kind == "music":
             p.musics = [m for m in p.musics if m["id"] != id_]
             self.sync_players()
+        elif kind == "ovl":
+            p.overlays = [o for o in p.overlays if o["id"] != id_]
         else:
             p.blurs = [b for b in p.blurs if b["id"] != id_]
         if p.active and p.active[1] == id_:
