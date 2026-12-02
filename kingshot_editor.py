@@ -1190,6 +1190,7 @@ class Timeline(QWidget):
         self.relayout()
         self._drag = None
         self.setFocusPolicy(Qt.NoFocus)
+        self.snap_t = None                # time a dragged layer is snapped to (a line is drawn there)
         self.drag_span = None             # while dragging a layer near the end: room to drag it further out
         self.v0, self.vlen = 0.0, 0.0     # visible window (seconds); vlen 0 = whole video
         self.on_view = None
@@ -1348,6 +1349,9 @@ class Timeline(QWidget):
             x1, x2 = self.x_of(p.sel[0]), self.x_of(p.sel[1])
             q.setPen(QPen(QColor(C_ACCENT), 2)); q.setBrush(QColor(79, 140, 255, 70))
             q.drawRoundedRect(QRectF(x1, lr.top(), max(2, x2 - x1), lr.height()), 5, 5)
+        if self.snap_t is not None:
+            xs = self.x_of(self.snap_t)
+            q.setPen(QPen(QColor("#ffffff"), 2, Qt.DashLine)); q.drawLine(QPointF(xs, 2), QPointF(xs, self.height() - 4))
         x = self.x_of(self.win.cur_time())
         q.setPen(QPen(C_PH, 2)); q.drawLine(QPointF(x, 2), QPointF(x, self.height() - 4))
         q.setBrush(C_PH); q.setPen(Qt.NoPen)
@@ -1411,6 +1415,24 @@ class Timeline(QWidget):
                     return kind, it, "move"
         return None, None, None
 
+    def snap_to(self, vals, it, d):
+        """Closest snap point (0, the main video's end, the playhead, other layers' edges) to any of the times in vals,
+        within 10 pixels. Returns (how far to move, the snap time) or None."""
+        p = self.p
+        pts = [0.0, p.dur, d.get("ph0", 0.0)]
+        for o in p.overlays:
+            if o is not it:
+                pts += [o["a"], o["b"]]
+        x0, w = self.area()
+        tol = 10 / max(1, w) * self.view()[1]
+        best = None
+        for v in vals:
+            for pt in pts:
+                dl = pt - v
+                if abs(dl) <= tol and (best is None or abs(dl) < abs(best[0])):
+                    best = (dl, pt)
+        return best
+
     def mouseMoveEvent(self, e):
         pos = e.position()
         d = self._drag
@@ -1445,7 +1467,7 @@ class Timeline(QWidget):
         else:
             it, mode = d["it"], d["mode"]
             if not d["moved"]:
-                if abs(pos.x() - d["x0"]) < 3:
+                if abs(pos.x() - d["x0"]) < 3 and not (d.get("y0") is not None and abs(pos.y() - d["y0"]) > 12):
                     return
                 d["moved"] = True
                 self.win.push_undo()
@@ -1463,29 +1485,66 @@ class Timeline(QWidget):
                     it["len"] = clamp(d["l0"] + do, 0.5, hi)
                 self.win.changed(light=True)
                 return
+            ovl = d["ikind"] == "ovl"
+            if ovl and mode in ("move", "b") and not self.vlen:
+                x0_, w_ = self.area()
+                cur_span = self.drag_span or p.tdur
+                if pos.x() > x0_ + w_ - 36 and it["b"] >= cur_span * 0.9:
+                    # pushing a layer against the right edge: make room (the view zooms out) and carry on from here
+                    self.drag_span = cur_span * 1.5
+                    t = self.t_of(pos.x())
+                    d.update(a0=it["a"], b0=it["b"], t0=t, inn0=it.get("inn", 0.0))
             dt = t - d["t0"]
             vid = it.get("vid")
+            snap_on = ovl and not (e.modifiers() & Qt.AltModifier)       # hold Alt to move without snapping
+            self.snap_t = None
             if mode == "a":
                 lo = max(0.0, d["a0"] - d["inn0"]) if vid else 0
-                it["a"] = clamp(d["a0"] + dt, lo, it["b"] - 0.05)
+                na = d["a0"] + dt
+                if snap_on:
+                    sn = self.snap_to([na], it, d)
+                    if sn:
+                        na += sn[0]; self.snap_t = sn[1]
+                it["a"] = clamp(na, lo, it["b"] - 0.05)
                 if vid:                      # trimming the start of a video clip skips its first seconds
                     it["inn"] = d["inn0"] + (it["a"] - d["a0"])
                 self.win.seek(it["a"])
             elif mode == "b":
-                cap = self.span() if d["ikind"] == "ovl" else p.dur
+                cap = self.span() if ovl else p.dur
                 hi = min(cap, it["a"] + it["dur"] - it["inn"]) if vid else cap
-                it["b"] = clamp(d["b0"] + dt, it["a"] + 0.05, max(hi, it["a"] + 0.05))
+                nb = d["b0"] + dt
+                if snap_on:
+                    sn = self.snap_to([nb], it, d)
+                    if sn:
+                        nb += sn[0]; self.snap_t = sn[1]
+                it["b"] = clamp(nb, it["a"] + 0.05, max(hi, it["a"] + 0.05))
                 self.win.seek(max(it["a"], it["b"] - 0.04))
             else:
                 ln = d["b0"] - d["a0"]
-                it["a"] = clamp(d["a0"] + dt, 0, (self.span() if d["ikind"] == "ovl" else p.dur) - ln)
+                na = d["a0"] + dt
+                if snap_on:       # clips line up end to start: the clip's start or end snaps to other edges
+                    sn = self.snap_to([na, na + ln], it, d)
+                    if sn:
+                        na += sn[0]; self.snap_t = sn[1]
+                it["a"] = clamp(na, 0, (self.span() if ovl else p.dur) - ln)
                 it["b"] = it["a"] + ln
                 self.win.seek(it["a"])
-                if d["ikind"] == "ovl":          # dragging up / down moves a picture to another track
-                    lane = int((pos.y() - self.RULER - 2) // (self.TRACK + self.GAP)) - self.ovl_base()
-                    lane = int(clamp(lane, 0, min(OVL_MAX_LANES, p.ovl_lanes(True)) - 1))
-                    if lane != it["lane"]:
+                if ovl:
+                    # Sliding sideways never changes track. Only a clear, deliberate move up or down does, and a brand
+                    # new track needs an extra push below the last one (at most one new track per drag).
+                    raw = (pos.y() - d["y0"]) / (self.TRACK + self.GAP)
+                    lane = d["lane0"]
+                    if abs(raw) >= 0.75:
+                        lane = d["lane0"] + (int(raw + 0.5) if raw > 0 else -int(-raw + 0.5))
+                        lane = int(clamp(lane, 0, d["nl0"]))
+                        if lane == d["nl0"] and raw < (d["nl0"] - d["lane0"]) + 0.6:
+                            lane = d["nl0"] - 1
+                    want_spare = False         # moving into the new track creates it, no extra empty track
+                    if lane >= OVL_MAX_LANES:
+                        lane = OVL_MAX_LANES - 1
+                    if lane != it["lane"] or want_spare != self.spare:
                         it["lane"] = lane
+                        self.spare = want_spare
                         self.relayout()
             self.win.changed(light=True)
 
@@ -1509,13 +1568,12 @@ class Timeline(QWidget):
         kind, it, mode = self.item_at(pos)
         if it:
             p.active = (kind, it["id"])
-            self.spare = kind == "ovl"
-            if kind == "ovl" and it["b"] >= p.tdur * 0.8 and not self.vlen:
-                self.drag_span = p.tdur * 1.6      # room to drag a layer past the end of the video
+            self.spare = False
+            ph0 = self.win.cur_time()
             if kind in ("blur", "ovl") and not (it["a"] <= self.win.cur_time() < it["b"]):
                 self.win.seek(it["a"])
             self._drag = {"kind": "item", "it": it, "ikind": kind, "mode": mode, "t0": t, "x0": pos.x(),
-                          "moved": False}
+                          "moved": False, "y0": pos.y(), "ph0": ph0, "lane0": it.get("lane", 0), "nl0": p.ovl_lanes()}
             if kind == "music":
                 self._drag.update(o0=p.fin(t), s0=it["start"], i0=it["inn"], l0=it["len"])
             else:
@@ -1577,6 +1635,7 @@ class Timeline(QWidget):
         if d["kind"] == "item" and d["moved"] and d["ikind"] == "cut":
             p.norm_cuts()
         self.spare = False
+        self.snap_t = None
         self.drag_span = None
         p.compact_lanes()
         self.relayout()
