@@ -350,11 +350,17 @@ class Project:
         """Height of a picture as a fraction of the output frame height (its shape is kept)."""
         return o["w"] * self.W * o["ih"] / max(1, o["iw"]) / self.H
 
-    def ovl_lanes(self):
-        """Picture tracks shown on the timeline: none until a picture exists, then one spare empty track."""
+    def ovl_lanes(self, spare=False):
+        """Picture tracks shown on the timeline: only the ones in use (plus one empty one while dragging a picture)."""
         if not self.overlays:
             return 0
-        return min(OVL_MAX_LANES, max(2, max(o["lane"] for o in self.overlays) + 2))
+        return min(OVL_MAX_LANES, max(o["lane"] for o in self.overlays) + 1 + (1 if spare else 0))
+
+    def compact_lanes(self):
+        """Close gaps so there is never an empty Image track in the middle."""
+        used = sorted({o["lane"] for o in self.overlays})
+        for o in self.overlays:
+            o["lane"] = used.index(o["lane"])
 
     def active_item(self):
         return self.item(*self.active) if self.active else None
@@ -1124,6 +1130,7 @@ class Timeline(QWidget):
         super().__init__()
         self.win = win
         self.setMouseTracking(True)
+        self.spare = False                # one extra empty Image track is shown while dragging a picture
         self.relayout()
         self._drag = None
         self.setFocusPolicy(Qt.NoFocus)
@@ -1136,7 +1143,7 @@ class Timeline(QWidget):
 
     def relayout(self):
         """The Blur lane only exists while 'Blur tools' is ticked; picture lanes appear once a picture is added."""
-        n = self.ovl_base() + self.p.ovl_lanes()
+        n = self.ovl_base() + self.p.ovl_lanes(self.spare)
         self.setFixedHeight(self.RULER + n * (self.TRACK + self.GAP) + 4)
 
     def ovl_base(self):
@@ -1215,7 +1222,7 @@ class Timeline(QWidget):
         q.setPen(QColor(C_DIM))
         f = q.font(); f.setPointSize(9); q.setFont(f)
         names = [(0, "Video"), (1, "Music")] + ([(2, "Blur")] if self.win.blur_tools else [])
-        names += [(self.ovl_base() + i, f"Image {i + 1}") for i in range(p.ovl_lanes())]
+        names += [(self.ovl_base() + i, f"Image {i + 1}") for i in range(p.ovl_lanes(self.spare))]
         for lane, name in names:
             lr = self.lane_rect(lane)
             q.drawText(QRectF(6, lr.top(), self.LBL - 8, lr.height()), Qt.AlignVCenter, name)
@@ -1405,7 +1412,7 @@ class Timeline(QWidget):
                 self.win.seek(it["a"])
                 if d["ikind"] == "ovl":          # dragging up / down moves a picture to another track
                     lane = int((pos.y() - self.RULER - 2) // (self.TRACK + self.GAP)) - self.ovl_base()
-                    lane = int(clamp(lane, 0, min(OVL_MAX_LANES, p.ovl_lanes()) - 1))
+                    lane = int(clamp(lane, 0, min(OVL_MAX_LANES, p.ovl_lanes(True)) - 1))
                     if lane != it["lane"]:
                         it["lane"] = lane
                         self.relayout()
@@ -1431,6 +1438,7 @@ class Timeline(QWidget):
         kind, it, mode = self.item_at(pos)
         if it:
             p.active = (kind, it["id"])
+            self.spare = kind == "ovl"
             if kind in ("blur", "ovl") and not (it["a"] <= self.win.cur_time() < it["b"]):
                 self.win.seek(it["a"])
             self._drag = {"kind": "item", "it": it, "ikind": kind, "mode": mode, "t0": t, "x0": pos.x(),
@@ -1454,6 +1462,13 @@ class Timeline(QWidget):
             return
         kind, it, _ = self.item_at(QPointF(e.pos()))
         if not it:
+            lane = int((e.pos().y() - self.RULER - 2) // (self.TRACK + self.GAP)) - self.ovl_base()
+            if 0 <= lane < p.ovl_lanes():
+                n = sum(1 for o in p.overlays if o["lane"] == lane)
+                menu = QMenu(self)
+                menu.addAction(f"🗑  Remove track Image {lane + 1}" + (f" and its {n} item{'s' * (n > 1)}" if n else ""),
+                               lambda: self.win.remove_track(lane))
+                menu.exec(e.globalPos())
             return
         p.active = (kind, it["id"])
         self.win.changed()
@@ -1487,6 +1502,9 @@ class Timeline(QWidget):
             self.win.toast("Video trimmed. Drag the edge back to undo, or press Ctrl+Z.")
         if d["kind"] == "item" and d["moved"] and d["ikind"] == "cut":
             p.norm_cuts()
+        self.spare = False
+        p.compact_lanes()
+        self.relayout()
         self.win.changed()
 
 
@@ -3086,7 +3104,7 @@ class Main(QMainWindow):
                     if c.isValid():
                         self.text_changed(it, color=c.name())
                 row = QHBoxLayout()
-                row.addWidget(self.small_btn("Edit text…", edit_words)); row.addWidget(self.small_btn("Colour…", pick_color))
+                row.addWidget(self.small_btn("Edit text…", lambda: edit_words())); row.addWidget(self.small_btn("Colour…", lambda: pick_color()))
                 l.addLayout(row)
                 k = QCheckBox("Dark box behind the text"); k.setChecked(it["txt"]["box"]); k.setFocusPolicy(Qt.NoFocus)
                 k.toggled.connect(lambda on, it=it: self.text_changed(it, box=on))
@@ -3799,9 +3817,21 @@ class Main(QMainWindow):
             self.sync_players()
         elif kind == "ovl":
             p.overlays = [o for o in p.overlays if o["id"] != id_]
+            p.compact_lanes()
         else:
             p.blurs = [b for b in p.blurs if b["id"] != id_]
         if p.active and p.active[1] == id_:
+            p.active = None
+        self.changed()
+
+    def remove_track(self, lane):
+        self.push_undo()
+        p = self.p
+        p.overlays = [o for o in p.overlays if o["lane"] != lane]
+        for o in p.overlays:
+            if o["lane"] > lane:
+                o["lane"] -= 1
+        if p.active and not p.active_item():
             p.active = None
         self.changed()
 

@@ -6,6 +6,7 @@
 - Each picture gets a block on an **Image track**. Drag its ends to choose when it shows, drag it up or down to move it to another track (higher tracks are on top). More Image tracks appear as you add pictures.
 - New: **🔤 Add text**. Type text, pick its colour, optionally a dark box behind it. It lives on the Image tracks like a picture.
 - New: **✂ Cut out** button under the video (next to Play). Select a part on the Video track, click it, and that part is removed, also from the middle of the video.
+- Image tracks only show while they're in use. Right-click an Image track to remove it.
 - Drag the picture on the preview to place it, drag its corners to resize. The side panel has Size and Opacity.
 
 ## 1.1
