@@ -1866,6 +1866,17 @@ def clean_download_leftovers(max_age=600):
         pass
 
 
+LAYER_PREVIEWS = PREVIEWS / "layers"                      # preview copies of AV1 layer clips
+
+
+def clean_layer_previews():
+    try:
+        for f in LAYER_PREVIEWS.iterdir():
+            f.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def clean_previews(keep=None):
     try:
         for f in PREVIEWS.iterdir():
@@ -2094,15 +2105,19 @@ class ProxyDialog(QDialog):
     """Windows can't always play AV1 in the preview (it needs a free add-on from Microsoft). Instead of failing,
     FFmpeg makes a small preview copy once; the export still uses the original file."""
 
-    def __init__(self, parent, project):
+    def __init__(self, parent, project, out_dir=None):
         super().__init__(parent)
         self.setWindowTitle("Preparing the preview")
         self.setModal(True)
         self.setMinimumWidth(460)
         self.p, self.out, self.hwdec, self.ex, self.result_path = project, None, True, None, ""
-        PREVIEWS.mkdir(parents=True, exist_ok=True)
-        clean_previews()
-        self.out = PREVIEWS / f"{Path(project.src).stem[:60]}_preview.mp4"
+        if out_dir:        # a layer clip: keep the main video's preview file
+            out_dir.mkdir(parents=True, exist_ok=True)
+            self.out = out_dir / f"{int(time.time() * 1000)}_{Path(project.src).stem[:50]}_preview.mp4"
+        else:
+            PREVIEWS.mkdir(parents=True, exist_ok=True)
+            clean_previews()
+            self.out = PREVIEWS / f"{Path(project.src).stem[:60]}_preview.mp4"
         lay = QVBoxLayout(self)
         lay.addWidget(QLabel("<b>This AV1 video can't be previewed directly on this PC</b>"))
         self.note = QLabel("Making a small preview copy so you can cut and edit. Your export still uses the original "
@@ -2834,6 +2849,7 @@ class Main(QMainWindow):
         QTimer.singleShot(5000, self.updater.check)       # quiet check a few seconds after start
         clean_download_leftovers()
         clean_previews()
+        clean_layer_previews()
         # manual blur boxes are an extra: hidden until "Blur tools" is ticked (remembered)
         self.blur_tools = str(self.settings.value("blurTools", "false")).lower() in ("true", "1")
         self.setWindowTitle(APP_NAME)
@@ -3655,6 +3671,8 @@ class Main(QMainWindow):
             if not added:
                 self.push_undo()
             o["x"], o["y"] = (1 - o["w"]) / 2, (1 - p.ovl_h(o)) / 2
+            if o["codec"] == "av1":
+                self.make_layer_proxy(o, i)       # Windows often can't play AV1: make a small preview copy (export uses the original)
             p.overlays.append(o)
             if after:
                 self.ovl_fill(o, push=False)
@@ -3672,6 +3690,20 @@ class Main(QMainWindow):
                         f"Added {len(added)} video{'s' * (len(added) > 1)} on new Layer track{'s' * (len(added) > 1)} 🎬  "
                         "Drag it on the video to place it, drag its bar to choose when it shows (it can go past the end)."))
 
+    def make_layer_proxy(self, o, info):
+        """AV1 layer clip: FFmpeg makes a small H.264 preview copy so the clip's picture and sound play in the preview."""
+        from types import SimpleNamespace
+        fake = SimpleNamespace(src=o["path"], info=info, dur=info["duration"])
+        d = ProxyDialog(self, fake, out_dir=LAYER_PREVIEWS)
+        d.note.setText("Making a small preview copy of this clip so it plays in the editor. Your export still uses the "
+                       "original file in full quality.")
+        ok = d.exec() and d.result_path
+        if ok:
+            o["preview"] = d.result_path
+        else:
+            self.toast("No preview for this clip, but it will still be in the export.")
+        d.deleteLater()
+
     # ---- video clips on layers: a small player per clip for the preview
     def sync_vplayers(self):
         ids = {o["id"] for o in self.p.overlays if o.get("vid")}
@@ -3685,7 +3717,7 @@ class Main(QMainWindow):
                 mp = QMediaPlayer(self); ao = QAudioOutput(self); sink = QVideoSink(self)
                 mp.setAudioOutput(ao); mp.setVideoSink(sink)
                 sink.videoFrameChanged.connect(lambda fr, o=o: self.on_vframe(o, fr))
-                mp.setSource(QUrl.fromLocalFile(o["path"]))
+                mp.setSource(QUrl.fromLocalFile(o.get("preview") or o["path"]))
                 mp.setPlaybackRate(min(8.0, self.p.speed * self.preview_mult))
                 mp.pause()
                 self.vplayers[o["id"]] = (mp, ao, sink)
